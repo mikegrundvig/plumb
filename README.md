@@ -15,6 +15,34 @@ and none breaks a rule; the author's own product boards route clean; 25 of KiCad
 are followed. On KiCad's own demo boards it is surveyed against Freerouting and KiCadRoutingTools
 (`tools/demos.sh`). Alpha: nothing has yet been ordered from a board it routed.
 
+## What it does
+
+A netlist in, a placed and routed board out, in one command (`plumb place circuit.net`): the parts
+arrive in a row beside an empty outline, and come back placed, routed, with the ground pour filled and
+KiCad's DRC clean.
+
+<p>
+<img src="docs/images/netlist-before.png" width="49%" alt="parts from a netlist, beside the empty outline">
+<img src="docs/images/netlist-after.png" width="49%" alt="the same circuit placed and routed by plumb">
+</p>
+
+An RP2040 macro pad an AI agent designed with it: switches, LEDs and encoder on the front, the
+controller, flash, crystal and regulator placed on the back between the switch pins (`[[back]]` in the
+intent file), routed on two layers. KiCad's DRC finds nothing wrong.
+
+<p>
+<img src="docs/images/macropad-top.png" width="49%" alt="macro pad, front">
+<img src="docs/images/macropad-back.png" width="49%" alt="macro pad, back: the electronics under the switches">
+</p>
+
+Generated test boards routed by plumb (pours hidden to show the tracks; red top, blue bottom): a 2-layer
+board with an LQFP microcontroller, and a 4-layer one (its inner layers are planes).
+
+<p>
+<img src="docs/images/board-2layer-copper.png" width="49%" alt="2-layer board, tracks">
+<img src="docs/images/board-4layer-copper.png" width="49%" alt="4-layer board, tracks">
+</p>
+
 ## Install
 
 One binary; the Python half (KiCad's board reader and writer) is inside it. It needs KiCad 10 installed:
