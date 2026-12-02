@@ -1,0 +1,24 @@
+[package]
+name = "plumb"
+version = "0.1.0"
+edition = "2021"
+description = "Places and routes KiCad boards: follows every design rule or refuses, and says why a connection is missing"
+license = "AGPL-3.0-only"
+readme = "README.md"
+keywords = ["kicad", "pcb", "autorouter", "eda"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+# the placement constraints file (`plumb place`)
+toml = "1.2.1"
+# the MCP server (`plumb mcp`), only with --features mcp
+rmcp = { version = "3.9.0", default-features = false, features = ["server", "transport-io"], optional = true }
+tokio = { version = "1.54.1", features = ["rt", "macros", "io-std", "process"], optional = true }
+
+[features]
+mcp = ["dep:rmcp", "dep:tokio"]
+
+[profile.release]
+opt-level = 3

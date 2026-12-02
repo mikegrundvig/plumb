@@ -1,0 +1,62 @@
+{
+  "_about": "Board makers' published limits for their standard (cheapest) rigid FR-4 service, 1 oz outer copper, in mm, as read from each maker's own pages on the date given. A preset is a floor: kicad_fab.py raises the board's KiCad minimums and net classes to it, never lowers them. Keys under each layer count are KiCad's board-setup rule names; pth_annular, npth_min and pth_hole_to_hole are checked on footprints by the review. A value a maker does not publish is left out (the board's own stands). Plated slots (an oval hole) are judged by what each maker publishes for slots: plated_slot_min (width) and slot_annular (ring); a maker that publishes no slot ring asks none (JLCPCB's own footprint for the HRO TYPE-C-31-D-15B has none at the slot ends).",
+  "jlcpcb": {
+    "name": "JLCPCB, standard rigid FR-4",
+    "source": "https://jlcpcb.com/capabilities/pcb-capabilities",
+    "read": "2026-11-29",
+    "notes": "Via 0.15/0.25 mm is the stated minimum (0.2 mm hole preferred); 0.1 mm drills cost more and are left out. Hole clearance is via hole to track (PTH to track: 0.28 mm, checked on footprints). Plated slots: 0.5 mm wide on 2 layers, 0.35 mm on more; no slot ring published.",
+    "layers": {
+      "2": {"min_track_width": 0.1, "min_clearance": 0.1, "min_via_diameter": 0.25, "min_through_hole_diameter": 0.15, "min_via_annular_width": 0.05, "min_hole_clearance": 0.2, "min_hole_to_hole": 0.2, "min_copper_edge_clearance": 0.2, "min_text_height": 1.0, "min_text_thickness": 0.15, "pth_annular": 0.18, "npth_min": 0.5, "pth_hole_to_hole": 0.45, "pth_hole_clearance": 0.28, "plated_slot_min": 0.5},
+      "4": {"min_track_width": 0.09, "min_clearance": 0.09, "min_via_diameter": 0.25, "min_through_hole_diameter": 0.15, "min_via_annular_width": 0.05, "min_hole_clearance": 0.2, "min_hole_to_hole": 0.2, "min_copper_edge_clearance": 0.2, "min_text_height": 1.0, "min_text_thickness": 0.15, "pth_annular": 0.15, "npth_min": 0.5, "pth_hole_to_hole": 0.45, "pth_hole_clearance": 0.28, "plated_slot_min": 0.35}
+    }
+  },
+  "pcbway": {
+    "name": "PCBWay, standard PCB",
+    "source": "https://www.pcbway.com/capabilities.html",
+    "read": "2026-11-29",
+    "notes": "Drills under 0.2 mm cost extra and are left out. Copper to edge, hole-to-hole and the PTH ring are the advanced table's normal-process values (the standard table does not give them). Hole clearance is not published. Plated slot at least 0.5 mm (advanced table); no slot ring published.",
+    "layers": {
+      "2": {"min_track_width": 0.1, "min_clearance": 0.1, "min_via_diameter": 0.5, "min_through_hole_diameter": 0.2, "min_via_annular_width": 0.15, "min_hole_to_hole": 0.28, "min_copper_edge_clearance": 0.25, "min_text_height": 0.8, "min_text_thickness": 0.15, "pth_annular": 0.25, "pth_hole_to_hole": 0.41, "plated_slot_min": 0.5},
+      "4": {"min_track_width": 0.1, "min_clearance": 0.1, "min_via_diameter": 0.5, "min_through_hole_diameter": 0.2, "min_via_annular_width": 0.15, "min_hole_to_hole": 0.28, "min_copper_edge_clearance": 0.25, "min_text_height": 0.8, "min_text_thickness": 0.15, "pth_annular": 0.25, "pth_hole_to_hole": 0.41, "plated_slot_min": 0.5}
+    }
+  },
+  "oshpark": {
+    "name": "OSH Park, standard prototype",
+    "source": "https://docs.oshpark.com/design-tools/kicad/kicad-design-rules/",
+    "read": "2026-11-29",
+    "notes": "Their KiCad board-setup table. 4-layer: plated drill to inner copper 0.254 mm (not a KiCad board-setup rule).",
+    "layers": {
+      "2": {"min_track_width": 0.1524, "min_clearance": 0.1524, "min_connection": 0.1524, "min_via_diameter": 0.508, "min_through_hole_diameter": 0.254, "min_via_annular_width": 0.127, "min_hole_clearance": 0.127, "min_hole_to_hole": 0.127, "min_copper_edge_clearance": 0.381, "min_text_thickness": 0.127, "pth_annular": 0.127},
+      "4": {"min_track_width": 0.127, "min_clearance": 0.127, "min_connection": 0.127, "min_via_diameter": 0.4572, "min_through_hole_diameter": 0.254, "min_via_annular_width": 0.1016, "min_hole_clearance": 0.127, "min_hole_to_hole": 0.127, "min_copper_edge_clearance": 0.381, "min_text_thickness": 0.127, "pth_annular": 0.1016}
+    }
+  },
+  "aisler-hasl": {
+    "name": "AISLER, 2 layers, 1.6 mm, 35 um, HASL",
+    "source": "https://community.aisler.net/t/2-layer-1-6-mm-35-m-hasl-design-rules/3735",
+    "read": "2026-11-29",
+    "notes": "Through-hole drill here is the via drill (0.3 mm); component holes start at 0.5 mm, checked on footprints. Only 2 layers read. PTH slot ring 0.3 mm.",
+    "layers": {
+      "2": {"min_track_width": 0.2, "min_clearance": 0.15, "min_via_diameter": 0.7, "min_through_hole_diameter": 0.3, "min_via_annular_width": 0.2, "min_hole_to_hole": 0.3, "min_copper_edge_clearance": 0.3, "min_text_height": 0.8, "min_text_thickness": 0.15, "pth_annular": 0.3, "npth_min": 0.5, "pth_min": 0.5, "slot_annular": 0.3}
+    }
+  },
+  "aisler-enig": {
+    "name": "AISLER, 35 um, ENIG",
+    "source": "https://community.aisler.net/t/4-layer-35-m-enig-design-rules/3733",
+    "read": "2026-11-29",
+    "notes": "2 layers: https://community.aisler.net/t/2-layer-1-6mm-35-m-enig-design-rules/3732. Through-hole drill is the via drill; component holes start at 0.5 mm. PTH slot ring 0.3 mm.",
+    "layers": {
+      "2": {"min_track_width": 0.125, "min_clearance": 0.125, "min_via_diameter": 0.45, "min_through_hole_diameter": 0.25, "min_via_annular_width": 0.1, "min_hole_to_hole": 0.3, "min_copper_edge_clearance": 0.3, "min_text_height": 0.8, "min_text_thickness": 0.15, "pth_annular": 0.3, "npth_min": 0.5, "pth_min": 0.5, "slot_annular": 0.3},
+      "4": {"min_track_width": 0.125, "min_clearance": 0.125, "min_via_diameter": 0.45, "min_through_hole_diameter": 0.25, "min_via_annular_width": 0.1, "min_hole_to_hole": 0.3, "min_copper_edge_clearance": 0.3, "min_text_height": 0.8, "min_text_thickness": 0.15, "pth_annular": 0.3, "npth_min": 0.5, "pth_min": 0.5, "slot_annular": 0.3}
+    }
+  },
+  "eurocircuits": {
+    "name": "Eurocircuits, PCB proto",
+    "source": "https://www.eurocircuits.com/services/pcb-proto/",
+    "read": "2026-11-29",
+    "notes": "Pads are finished hole + 0.35 mm (ring 0.175 mm). Hole-to-hole is 0.25 mm between drill tools, which are 0.1 mm over the finished hole, so 0.35 mm between finished holes. Copper to edge: 0.25 mm outer, 0.4 mm inner (4 layers take 0.4).",
+    "layers": {
+      "2": {"min_track_width": 0.15, "min_clearance": 0.15, "min_via_diameter": 0.6, "min_through_hole_diameter": 0.25, "min_via_annular_width": 0.175, "min_hole_to_hole": 0.35, "min_copper_edge_clearance": 0.25, "min_text_height": 1.0, "min_text_thickness": 0.1, "pth_annular": 0.175, "npth_min": 0.35},
+      "4": {"min_track_width": 0.15, "min_clearance": 0.15, "min_via_diameter": 0.6, "min_through_hole_diameter": 0.25, "min_via_annular_width": 0.175, "min_hole_to_hole": 0.35, "min_copper_edge_clearance": 0.4, "min_text_height": 1.0, "min_text_thickness": 0.1, "pth_annular": 0.175, "npth_min": 0.35}
+    }
+  }
+}
