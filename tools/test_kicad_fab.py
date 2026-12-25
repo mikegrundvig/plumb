@@ -115,6 +115,16 @@ def main():
         code, v = run(paths, "aisler-enig")
         check(any(x["what"] == "pad widened for the ring" for x in v["fixed"]), "AISLER asks a 0.3 mm slot ring: the slot's pad is widened")
 
+        # Seeed Fusion: 4 mil tracks on 2 layers, 0.15 mm on 4 (its inner layers), 0.3 mm to the edge
+        for layers, track in ((2, 0.1016), (4, 0.15)):
+            paths2 = os.path.join(d, "seeed%d.kicad_pcb" % layers)
+            pros = board(paths2, layers, 0.3)
+            code, v = run(paths2, "seeed")
+            with open(pros) as f:
+                r = json.load(f)["board"]["design_settings"]["rules"]
+            check(code == 0 and abs(r["min_track_width"] - track) < 1e-9 and abs(r["min_copper_edge_clearance"] - 0.3) < 1e-9 and abs(r["min_hole_clearance"] - 0.3048) < 1e-9,
+                  "seeed applies to a %d-layer board: tracks %s, 0.3 to the edge (%s)" % (layers, track, {k: r.get(k) for k in ("min_track_width", "min_copper_edge_clearance", "min_hole_clearance")}))
+
         path4 = os.path.join(d, "f.kicad_pcb")
         pro4 = board(path4, 4, 0.3)
         before = open(pro4).read()

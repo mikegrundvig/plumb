@@ -9,6 +9,7 @@ import pcbnew
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kicad_rule_tables import Tables  # noqa: E402
+from kicad_versions import board_outline, no_zone_fills  # noqa: E402
 from kicad_rules import Rules  # noqa: E402
 
 MM = 1e6
@@ -102,6 +103,18 @@ def sorted_zones(board):
     return sorted(board.Zones(), key=key)
 
 
+def mask_bridges_ignored(board_path):
+    """Whether the board's own project turns KiCad's solder-mask bridge check off
+    (rule_severities.solder_mask_bridge: ignore). Tracks keep out of openings
+    drawn in the mask because copper of two nets under one is that error; with
+    the check off there is no rule to keep, and a designer who bares a track
+    on purpose (an RF board) has it routed where it was."""
+    try:
+        with open(os.path.splitext(board_path)[0] + ".kicad_pro") as f:
+            return json.load(f)["board"]["design_settings"]["rule_severities"].get("solder_mask_bridge") == "ignore"
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
 def main():
     board = pcbnew.LoadBoard(sys.argv[1])
     bds = board.GetDesignSettings()
@@ -110,7 +123,7 @@ def main():
     cu = [pcbnew.F_Cu] + inner + [pcbnew.B_Cu]
 
     outline = pcbnew.SHAPE_POLY_SET()
-    if not board.GetBoardPolygonOutlines(outline, True):
+    if not board_outline(board, outline, True):
         raise SystemExit("no closed board outline")
     rings = []
     for i in range(outline.OutlineCount()):
@@ -175,18 +188,31 @@ def main():
     for fp in footprints(board):
         for pad in pads_of(fp):
             polys = {}
-            # an unplated hole is only a hole: KiCad gives it a pad shape the
-            # size of the drill, but there is no copper for a clearance rule
+            # an unplated hole with a pad shape no larger than its drill is only a
+            # hole: no copper for a clearance rule. One with copper round the hole
+            # has that copper kept clear of like any pad's (KiCad's own answer to
+            # which: FlashLayer. A 1.25 mm pad on a 1.2 mm unplated drill was taken
+            # for a bare hole and a track written 0.002 mm from it, 2026-12-03)
             plated = pad.GetAttribute() != pcbnew.PAD_ATTRIB_NPTH
             for li, layer in enumerate(cu):
-                if not plated or not pad.IsOnLayer(layer):
+                if not pad.IsOnLayer(layer) or (not plated and not pad.FlashLayer(layer)):
                     continue
                 ps = pad.GetEffectivePolygon(layer, pcbnew.ERROR_OUTSIDE)
                 if ps.OutlineCount():
                     polys[str(li)] = chain(ps.Outline(0))
             d = pad.GetDrillSize()
             pos = pad.GetPosition()
-            drill = [pos.x / MM, pos.y / MM, max(d.x, d.y) / MM] if d.x > 0 else None
+            # the hole as KiCad itself has it: a line with a width. Round: the line is a point.
+            # A slot: its two ends, and the hole is its width all the way between them (taken
+            # for a round hole as wide as it is long, an isolation slot swallowed its own chip's
+            # pads, 2026-12-03)
+            drill = slot = None
+            if d.x > 0:
+                hole = pad.GetEffectiveHoleShape()
+                a, b = hole.GetSeg().A, hole.GetSeg().B
+                drill = [pos.x / MM, pos.y / MM, hole.GetWidth() / MM]
+                if (a.x, a.y) != (b.x, b.y):
+                    slot = [[a.x / MM, a.y / MM], [b.x / MM, b.y / MM]]
             if not polys and drill is None:
                 continue
             # how the pad meets a pour of its own net: None = the zone decides
@@ -194,13 +220,29 @@ def main():
             name = pad.GetNetname()
             to_pour = tables.pad_to_pour(pad, zones_of.get(name, []))     # what a rule says, over the pad's own setting
             conn = to_pour.pop("zone_connection", conn)
+            # (a pad's own clearance counts when it is above zero: one set below zero, as
+            # old boards have, is no setting to KiCad, and the net classes' stands. A pad with
+            # none of its own takes the one set on its footprint, which KiCad puts above every
+            # rule just as it does the pad's: PAD::GetClearanceOverrides. PCBWorld's 0601 has a
+            # part set to 0.127 on a board of 0.1, and a track came 0.123 from its pad, 2026-12-05)
+            local = pad.GetLocalClearance()
+            if local is None and pad.GetParentFootprint() is not None:
+                local = pad.GetParentFootprint().GetLocalClearance()
+            pad_rules = tables.for_item(pad, own_clearance(name), max(0, local or 0) / MM)
+            if slot is not None and not plated:
+                # an unplated slot is milled, and KiCad takes it for a board edge as well as a
+                # hole (drc_test_provider_edge_clearance.cpp): copper keeps the edge clearance
+                # from it too, wherever that is the larger
+                for kind, of in (("track", "track"), ("via", "via"), ("zone", "track")):
+                    pad_rules["hole"][kind] = [max(a, b) for a, b in zip(pad_rules["hole"][kind], edge[of])]
             pads.append({"ref": fp.GetReference(), "num": pad.GetNumber(), **to_pour,
-                         "net": index.get(pad.GetNetname()), "polys": polys, "drill": drill,
+                         "net": index.get(pad.GetNetname()), "polys": polys, "drill": drill, "slot": slot, "plated": plated,
                          "at": [pos.x / MM, pos.y / MM], "zone_connection": conn,
                          "spoke_angle": pad.GetOrientationDegrees() + pad.GetThermalSpokeAngleDegrees(),
                          "pad_to_die": pad.GetPadToDieLength() / MM,
+                         "pin_type": pad.GetPinType() or None,
                          "side": cu.index(fp.GetLayer()) if fp.GetLayer() in cu else 0,
-                         "rules": tables.for_item(pad, own_clearance(name), (pad.GetLocalClearance() or 0) / MM)})
+                         "rules": pad_rules})
 
     tracks, vias = [], []
     for t in tracks_of(board):
@@ -240,7 +282,7 @@ def main():
             keepouts.append({"layers": layers, "poly": chain(o.Outline(i)),
                              "no_tracks": bool(z.GetDoNotAllowTracks()),
                              "no_vias": bool(z.GetDoNotAllowVias()),
-                             "no_fills": bool(z.GetDoNotAllowZoneFills()),
+                             "no_fills": no_zone_fills(z),
                              "owner": owner})
 
     # the footprints themselves, for a placement: where, which way, which
@@ -250,9 +292,29 @@ def main():
         side = 0 if fp.GetLayer() == pcbnew.F_Cu else len(cu) - 1
         cy = fp.GetCourtyard(pcbnew.F_CrtYd if side == 0 else pcbnew.B_CrtYd)
         court = [chain(cy.Outline(i)) for i in range(cy.OutlineCount())]
+        # what it draws on the other side's courtyard layer (a hot-swap socket on the back, the
+        # switch it holds on the front): parts on that side must stay out of it too
+        oy = fp.GetCourtyard(pcbnew.B_CrtYd if side == 0 else pcbnew.F_CrtYd)
+        court_other = [chain(oy.Outline(i)) for i in range(oy.OutlineCount())]
         pos = fp.GetPosition()
+        # the part's body as its fabrication layer draws it (the box round the shapes there): where
+        # a connector's mouth is, which a part facing out of the board stands flush with the edge by
+        fab, body = (pcbnew.F_Fab if side == 0 else pcbnew.B_Fab), None
+        for g in fp.GraphicalItems():
+            if g.GetLayer() == fab and isinstance(g, pcbnew.PCB_SHAPE):
+                # (the shape itself, not the pen it is drawn with: half the line's width comes off)
+                b, pen = g.GetBoundingBox(), max(0, g.GetWidth()) / 2
+                bb = [(b.GetLeft() + pen) / MM, (b.GetTop() + pen) / MM, (b.GetRight() - pen) / MM, (b.GetBottom() - pen) / MM]
+                body = bb if body is None else [min(body[0], bb[0]), min(body[1], bb[1]), max(body[2], bb[2]), max(body[3], bb[3])]
+        # (a body is a drawing the size of the part: a dot or a pin 1 mark alone on the fabrication
+        # layer is none, and a part made flush by one would stand far off its edge)
+        spots = [pad.GetPosition() for pad in fp.Pads()]
+        if body is not None and spots:
+            reach = max(max(p.x for p in spots) - min(p.x for p in spots), max(p.y for p in spots) - min(p.y for p in spots)) / MM
+            if max(body[2] - body[0], body[3] - body[1]) < 0.5 * reach:
+                body = None
         parts.append({"ref": fp.GetReference(), "at": [pos.x / MM, pos.y / MM], "rot": fp.GetOrientationDegrees(),
-                      "side": side, "locked": bool(fp.IsLocked()), "courtyard": court})
+                      "side": side, "locked": bool(fp.IsLocked()), "courtyard": court, "courtyard_other": court_other, "body": body})
     # pours: the router keeps each pour net in one piece. A zone may be on
     # several copper layers (GetLayer() is then UNDEFINED_LAYER) and its
     # outline may be several polygons with cut-outs: one entry per copper
@@ -297,6 +359,7 @@ def main():
     out = {"layers": n_cu, "outline": rings,
            "edge_clearance": bds.m_CopperEdgeClearance / MM,
            "hole_clearance": bds.m_HoleClearance / MM, "hole_to_hole": bds.m_HoleToHoleMin / MM,
+           "min_hole": bds.m_MinThroughDrill / MM,
            "min_track": bds.m_TrackMinWidth / MM, "min_spokes": bds.m_MinResolvedSpokes,
            "classes": tables.groups, "nets": nets, "pads": pads, "tracks": tracks, "vias": vias,
            "keepouts": keepouts, "zones": zones,
@@ -305,7 +368,7 @@ def main():
            "places": [list(d) for d in tables.place_digits], "region_reach": tables.reach,
            "sizes": tables.sized,
            "skew_groups": skew_groups, "graphics": copper_graphics, "via_graphics": other_graphics,
-           "mask_openings": sorted(tables.mask_openings, key=lambda m: json.dumps(m, sort_keys=True)), "footprints": parts,
+           "mask_openings": [] if mask_bridges_ignored(sys.argv[1]) else sorted(tables.mask_openings, key=lambda m: json.dumps(m, sort_keys=True)), "footprints": parts,
            "ignored_rules": problems, "pairs": pairs,
            "layer_distance": layer_distance(board, sys.argv[1], cu) if bds.m_UseHeightForLengthCalcs else []}
     with open(sys.argv[2], "w") as f:

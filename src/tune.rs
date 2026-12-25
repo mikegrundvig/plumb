@@ -167,7 +167,9 @@ impl<'a> Job<'a> {
             let (s, o) = if la < lb { (a, b) } else { (b, a) };
             let other: Vec<(usize, P, P)> = routes[o].tracks.iter().map(|t| (t.0, t.1, t.2)).chain(self.board.tracks.iter().filter(|t| t.net == Some(o)).map(|t| (t.layer, t.a, t.b))).collect();
             let (mut together, mut total) = (0.0, 0.0);
-            for t in &routes[s].tracks {
+            // (the copper already on the board counts with what was routed now: a routed board read 0 %)
+            let own: Vec<(usize, P, P)> = routes[s].tracks.iter().map(|t| (t.0, t.1, t.2)).chain(self.board.tracks.iter().filter(|t| t.net == Some(s)).map(|t| (t.layer, t.a, t.b))).collect();
+            for t in &own {
                 // sampled every 0.25 mm or so along each track
                 let pieces = (mm(t.1, t.2) / 0.25).ceil().max(1.0) as usize;
                 let each = mm(t.1, t.2) / pieces as f64;

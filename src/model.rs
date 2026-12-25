@@ -12,6 +12,10 @@ pub struct Board {
     pub edge_clearance: f64,
     pub hole_clearance: f64,
     pub hole_to_hole: f64,
+    /// The least drilled hole the board allows (KiCad's minimum through hole: the maker's, where
+    /// one is named). 0 from an old export: nothing is asked.
+    #[serde(default)]
+    pub min_hole: f64,
     pub min_track: f64,
     pub classes: HashMap<String, Class>,
     pub nets: Vec<Net>,
@@ -102,6 +106,14 @@ pub struct Footprint {
     pub locked: bool,
     #[serde(default)]
     pub courtyard: Vec<Vec<P>>,
+    /// What it draws on the courtyard layer of the side it is not on (a socket on the back whose
+    /// switch stands on the front); most parts draw none.
+    #[serde(default)]
+    pub courtyard_other: Vec<Vec<P>>,
+    /// The box round its body as the fabrication layer draws it, [x0, y0, x1, y1] where it
+    /// stands; none drawn: None.
+    #[serde(default)]
+    pub body: Option<[f64; 4]>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -239,6 +251,13 @@ pub struct Class {
     /// The narrowest track a rule allows this class, if one says.
     #[serde(default)]
     pub min_track: Option<f64>,
+    /// The smallest via the board's setup or a rule allows this class, and the least ring
+    /// asked round a via's hole, where the export says: what a via shrunk to fit may not go
+    /// under (`setup::smaller_vias`).
+    #[serde(default)]
+    pub min_via: Option<f64>,
+    #[serde(default)]
+    pub min_ring: Option<f64>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -256,6 +275,10 @@ pub struct Net {
     /// along the run.
     #[serde(default)]
     pub carry: Option<f64>,
+    /// The smallest via drill its current allows (set with `carry`): the
+    /// router drills its vias at least this (`review::via_for`).
+    #[serde(default)]
+    pub carry_drill: Option<f64>,
     /// Length rules: shortest and longest it may be, and the most it may
     /// differ from its differential partner.
     #[serde(default)]
@@ -291,7 +314,16 @@ pub struct Pad {
     #[serde(default)]
     pub num: String,
     pub polys: HashMap<String, Vec<P>>,
+    /// Its hole: centre and diameter; for a slot, the centre and the width.
     pub drill: Option<[f64; 3]>,
+    /// A slot's two ends (the centres of its round ends): the hole is as
+    /// wide as `drill` says all the way between them. None for a round hole.
+    #[serde(default)]
+    pub slot: Option<[P; 2]>,
+    /// Whether its hole is plated (it joins the pad's layers). Unplated: a
+    /// hole in the board and no more.
+    #[serde(default = "yes")]
+    pub plated: bool,
     #[serde(default)]
     pub at: Option<P>,
     /// How it meets a pour of its own net ("full", "thermal", "tht_thermal",
@@ -311,6 +343,9 @@ pub struct Pad {
     /// The layer of its footprint's side.
     #[serde(default)]
     pub side: usize,
+    /// Its pin's electrical type where the board carries it ("input", "power_in", "passive").
+    #[serde(default)]
+    pub pin_type: Option<String>,
     /// A rule's thermal relief for this pad, over the zone's own.
     #[serde(default)]
     pub thermal_gap: Option<f64>,
@@ -319,6 +354,25 @@ pub struct Pad {
     /// Spokes it must keep where it meets its pour through a thermal relief.
     #[serde(default)]
     pub min_spokes: Option<usize>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Pad {
+    /// Whether copper of the pad's net is joined to the pad on this layer, as
+    /// KiCad's connectivity has it: on every layer for a pad with a plated
+    /// hole; for a pad with none (a surface pad, an edge connector's, an
+    /// unplated hole with copper round it) on the first copper layer of its
+    /// stack and no other, whatever copper it has there
+    /// (connectivity_items.cpp: SMD, CONN and NPTH pads take the first layer).
+    pub fn joins_on(&self, layer: usize) -> bool {
+        if self.drill.is_some() && self.plated {
+            return true;
+        }
+        self.polys.keys().filter_map(|k| k.parse::<usize>().ok()).min() == Some(layer)
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -431,6 +485,11 @@ pub struct OutVia {
 
 #[derive(Serialize)]
 pub struct Output {
+    /// The work the run did: steps of its searches. The same on any machine.
+    pub work: u64,
+    /// The run was stopped past its allowance of work (`tries.rs`): nothing else here means anything.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     pub tracks: Vec<OutTrack>,
     pub vias: Vec<OutVia>,
     /// Rounded corners.
@@ -448,6 +507,8 @@ pub struct Output {
     pub dropped_vias: Vec<OutDropped>,
     /// Pour islands big enough to matter that no via could reach.
     pub unstitched_islands: usize,
+    /// Those islands, each with where it is (`unstitched_islands` is how many).
+    pub islands: Vec<OutIsland>,
     /// Connections still missing, as KiCad would count the gaps: for each
     /// net, its copper's separate pieces less one, the pour's pieces with
     /// copper in them included. 0 = complete.
@@ -480,11 +541,35 @@ pub struct Output {
     /// Why each missing connection is missing, for whoever places the
     /// parts to act on (src/why.rs).
     pub gaps: Vec<Gap>,
+    /// Vias smaller than their class's, taken where the class's did not fit (`--via-shrink`).
+    pub shrunk_vias: Vec<OutShrunk>,
+    /// What there is to say about the run that is neither a fault nor a rule.
+    pub notes: Vec<String>,
     /// Negotiation passes, and rounds of freeing boxed-in pour pads.
     pub iterations: usize,
     pub rounds: usize,
     pub seconds: f64,
     pub track_mm: f64,
+}
+
+/// A piece of a pour's fill that no via could join to the rest: whose, on which layer, about
+/// where, how big, and why no via went in.
+#[derive(Serialize, Clone)]
+pub struct OutIsland {
+    pub net: String,
+    pub layer: usize,
+    pub at: P,
+    pub mm2: f64,
+    pub why: String,
+}
+
+/// A via smaller than its class's: where, how big, and what the class asks.
+#[derive(Serialize, Clone)]
+pub struct OutShrunk {
+    pub net: String,
+    pub p: P,
+    pub d: f64,
+    pub class_d: f64,
 }
 
 /// One connection the router could not make, and why.
@@ -557,4 +642,7 @@ pub struct Neck {
     pub net: String,
     pub mm: f64,
     pub width: f64,
+    /// The box the narrowed lengths lie in (x0, y0, x1, y1; mm, as the board has them).
+    #[serde(default)]
+    pub within: Option<[f64; 4]>,
 }

@@ -8,6 +8,7 @@
 use crate::model::*;
 use std::collections::HashMap;
 
+#[derive(Clone)]
 pub struct Rulebook {
     /// Net class name -> index into every per-class list below.
     pub ids: HashMap<String, usize>,

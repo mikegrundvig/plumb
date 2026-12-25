@@ -58,6 +58,12 @@ def value(node, key, default=None):
     return f[0][1] if f and len(f[0]) > 1 else default
 
 
+# (reference, pad number): the pin's name, as the netlist gives it
+NAMES = {}
+# (reference, pad number): the pin's type, as the netlist gives it (input, power_in, passive ...)
+TYPES = {}
+
+
 def netlist(path):
     tree = sexpr(open(path, encoding="utf-8").read())
     root = tree[0] if tree and isinstance(tree[0], list) else tree
@@ -72,13 +78,93 @@ def netlist(path):
             fail("a component without a ref in %s" % path)
         if not fp or ":" not in fp:
             fail("%s has no footprint (write it as Library:Name)" % ref)
-        parts.append({"ref": ref, "value": value(c, "value", ""), "footprint": fp})
+        # its other fields (LCSC, MPN ...): they ride on the footprint, for the parts list
+        fields = {}
+        for group in find(c, "fields"):
+            for f in find(group, "field"):
+                name = value(f, "name")
+                text = f[-1] if len(f) > 2 and isinstance(f[-1], str) else ""
+                if name and name not in ("Footprint", "Datasheet", "Description", "Reference", "Value"):
+                    fields[name] = text
+        parts.append({"ref": ref, "value": value(c, "value", ""), "footprint": fp, "fields": fields})
     pins = {}
     for n in find(nets[0], "net") if nets else []:
         name = value(n, "name")
         for node in find(n, "node"):
             pins[(value(node, "ref"), value(node, "pin"))] = name
+            # what the pin is called rides on the pad, as KiCad's own netlist import leaves it
+            # (the assembly match reads a diode's K and A from it)
+            NAMES[(value(node, "ref"), value(node, "pin"))] = value(node, "pinfunction", "")
+            TYPES[(value(node, "ref"), value(node, "pin"))] = value(node, "pintype", "")
     return parts, pins
+
+
+def without_unreadable(text):
+    """A footprint file's text without the drawings that have a `NaN` where a number belongs
+    (JLCPCB's converter writes an arc it could not work out so, and KiCad then reads none of the
+    file), and how many those were with the line of the first."""
+    out, dropped, first = [], 0, None
+    depth, start, line = 0, None, 1
+    for i, ch in enumerate(text):
+        if ch == "\n":
+            line += 1
+        if ch == "(":
+            depth += 1
+            if depth == 2:
+                start, at = i, line
+        elif ch == ")":
+            if depth == 2 and start is not None:
+                item = text[start:i + 1]
+                if re.match(r"\((fp_arc|fp_line|fp_circle|fp_poly|fp_rect|fp_curve)\b", item) and re.search(r"[\s(]-?(NaN|nan|inf|Infinity)[\s)]", item):
+                    dropped += 1
+                    if first is None:
+                        first = at + item[:re.search(r"[\s(]-?(NaN|nan|inf|Infinity)[\s)]", item).start() + 1].count("\n")
+                    out.append((start, i + 1))
+                start = None
+            depth -= 1
+    for a, b in reversed(out):
+        text = text[:a] + text[b:]
+    return text, dropped, first
+
+
+def load_footprint(folder, name, ref, full, notes):
+    """The footprint, or (None, why not) in words that say which of three things it is: no such
+    library folder, no such file in it, or a file KiCad cannot read ("not found" for a file that was
+    there sent an agent after library names for eight calls, 2026-12-08)."""
+    if not os.path.isdir(folder):
+        return None, "%s: %s (its library's folder is not there: %s)" % (ref, full, folder)
+    path = os.path.join(folder, name + ".kicad_mod")
+    if not os.path.isfile(path):
+        names = sorted(f[:-10] for f in os.listdir(folder) if f.endswith(".kicad_mod"))
+        close = [n for n in names if name.lower() in n.lower() or n.lower() in name.lower()][:3]
+        if not close:   # a name a letter or two out
+            import difflib
+            close = difflib.get_close_matches(name, names, 3, 0.7)
+        return None, "%s: %s (the folder %s has no file %s.kicad_mod%s)" % (ref, full, folder, name, "; near names there: " + ", ".join(close) if close else "")
+    try:
+        fp = pcbnew.FootprintLoad(folder, name)
+        err = ""
+    except Exception as e:   # KiCad's parser says where it stopped
+        fp, err = None, str(e).strip().splitlines()[-1] if str(e).strip() else ""
+    if fp is not None:
+        return fp, None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    cleaned, dropped, line = without_unreadable(text)
+    if dropped:
+        import tempfile
+        tmp = tempfile.mkdtemp(suffix=".pretty")
+        with open(os.path.join(tmp, name + ".kicad_mod"), "w", encoding="utf-8") as f:
+            f.write(cleaned)
+        try:
+            fp = pcbnew.FootprintLoad(tmp, name)
+        except Exception:
+            fp = None
+        if fp is not None:
+            notes.append("%s: KiCad cannot read its footprint file as it is (%s, line %d: `NaN` where a number belongs, in %d drawing%s; its maker's converter wrote them): built without %s. Pads, courtyard and the other drawings are as the file has them; KiCad's own editor will not open the file until the line is taken out"
+                         % (ref, path, line, dropped, "" if dropped == 1 else "s", "it" if dropped == 1 else "them"))
+            return fp, None
+    return None, "%s: %s (the file is there and KiCad cannot read it: %s%s)" % (ref, full, path, "; " + err if err else "; open it in KiCad's footprint editor for the line")
 
 
 def library_dirs(netlist_path):
@@ -102,6 +188,11 @@ def library_dirs(netlist_path):
 
 def main():
     net_path, intent_path, out = sys.argv[1], sys.argv[2], sys.argv[3]
+    # each pin's type as its symbol gives it ({"U1.7": "input"}), for the pins the netlist gives none
+    symbol_types = {}
+    if "--types" in sys.argv[4:]:
+        with open(sys.argv[sys.argv.index("--types") + 1]) as f:
+            symbol_types = json.load(f)
     with open(intent_path, "rb") as f:
         intent = tomllib.load(f)
     b = intent.get("board", {})
@@ -126,18 +217,23 @@ def main():
         if len(r.get("allow", [])) == 1:
             for p in r.get("parts", []):
                 one_turn[p] = float(r["allow"][0])
-    missing, unwired = [], []
+    missing, unwired, notes = [], [], []
     x = ORIGIN[0]
     for p in parts:
         lib, name = p["footprint"].split(":", 1)
         folder = libs.get(lib) or os.path.join(stock, lib + ".pretty")
-        fp = pcbnew.FootprintLoad(folder, name) if os.path.isdir(folder) else None
+        fp, why = load_footprint(folder, name, p["ref"], p["footprint"], notes)
         if fp is None:
-            missing.append("%s: %s (looked in %s)" % (p["ref"], p["footprint"], folder))
+            missing.append(why)
             continue
         fp.SetFPID(pcbnew.LIB_ID(lib, name))
         fp.SetReference(p["ref"])
         fp.SetValue(p["value"])
+        for name, text in p["fields"].items():
+            fp.SetField(name, text)
+            field = fp.GetField(name)
+            if field is not None:
+                field.SetVisible(False)
         if p["ref"] in one_turn:
             fp.SetOrientationDegrees(one_turn[p["ref"]])
         # beside the board, below it, in a row
@@ -149,16 +245,53 @@ def main():
             # on the back, flipped left to right (placing turns it as KiCad turns a front part);
             # once it is on the board (KiCad crashes flipping a footprint that is not)
             fp.Flip(fp.GetPosition(), pcbnew.FLIP_DIRECTION_LEFT_RIGHT)
+        # no pour under it, where the intent asks ([[no_pour]]): a keep-out for pours only, in the
+        # board's copy of the footprint, so it goes where the part goes
+        for bare in intent.get("no_pour", []):
+            if p["ref"] not in bare.get("parts", []):
+                continue
+            court = fp.GetCourtyard(pcbnew.B_CrtYd if fp.IsFlipped() else pcbnew.F_CrtYd)
+            cb = court.BBox() if court.OutlineCount() else fp.GetBoundingBox(False)
+            m = int(float(bare.get("margin", 0.0)) * MM)
+            area = pcbnew.ZONE(fp)
+            area.SetIsRuleArea(True)
+            area.SetZoneName("no pour under %s" % p["ref"])
+            lset = pcbnew.LSET()
+            wanted = bare.get("layers") or [board.GetLayerName(l) for l in board.GetEnabledLayers().CuStack()]
+            for lname in wanted:
+                layer = board.GetLayerID(lname)
+                if layer < 0 or not pcbnew.IsCopperLayer(layer) or not board.IsLayerEnabled(layer):
+                    fail("[[no_pour]] layer %s is not a copper layer of this %d-layer board" % (lname, layers))
+                lset.AddLayer(layer)
+            area.SetLayerSet(lset)
+            for forbid in (area.SetDoNotAllowTracks, area.SetDoNotAllowVias, area.SetDoNotAllowPads, area.SetDoNotAllowFootprints):
+                forbid(False)
+            (area.SetDoNotAllowZoneFills if hasattr(area, "SetDoNotAllowZoneFills") else area.SetDoNotAllowCopperPour)(True)
+            ol = area.Outline()
+            ol.NewOutline()
+            for px, py in ((cb.GetLeft() - m, cb.GetTop() - m), (cb.GetRight() + m, cb.GetTop() - m), (cb.GetRight() + m, cb.GetBottom() + m), (cb.GetLeft() - m, cb.GetBottom() + m)):
+                ol.Append(int(px), int(py))
+            fp.Add(area)
         numbers = {pad.GetNumber() for pad in fp.Pads()}
         for pad in fp.Pads():
             n = pins.get((p["ref"], pad.GetNumber()))
             if n:
                 pad.SetNet(nets[n])
+            # (KiCad leaves a pad whose pin TYPE says no_connect out of its pours, which would change
+            # what the board is for a type somebody wrote in a netlist: such a type is not carried.
+            # Any other is: the board review tells an IC's supply pin from an input tied to a rail
+            # by it)
+            called = NAMES.get((p["ref"], pad.GetNumber()), "")
+            if called:
+                pad.SetPinFunction(called)
+            kind = TYPES.get((p["ref"], pad.GetNumber()), "") or symbol_types.get("%s.%s" % (p["ref"], pad.GetNumber()), "")
+            if kind and "no_connect" not in kind:
+                pad.SetPinType(kind)
         for (ref, pin), n in pins.items():
             if ref == p["ref"] and pin not in numbers:
                 unwired.append("%s.%s (%s): the footprint has no pad %s" % (ref, pin, n, pin))
     if missing:
-        fail("footprints not found: " + "; ".join(missing))
+        fail("footprints that could not be loaded: " + "; ".join(missing))
     if unwired:
         fail("pins the footprints do not have: " + "; ".join(unwired))
     refs = {p["ref"] for p in parts}
@@ -241,7 +374,7 @@ def main():
         rules["min_track_width"] = narrow
     with open(pro, "w") as f:
         json.dump(d, f, indent=2)
-    print(json.dumps({"built": out, "parts": len(parts), "nets": len(nets), "layers": layers, "size": [w, h],
+    print(json.dumps({"built": out, "parts": len(parts), "nets": len(nets), "layers": layers, "size": [w, h], "notes": notes,
                       "pours": [[p["net"], p["layers"]] for p in intent.get("pour", [])], "classes": [c["name"] for c in classes]}))
 
 

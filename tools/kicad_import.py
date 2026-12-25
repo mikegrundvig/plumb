@@ -6,6 +6,8 @@ import sys
 
 import pcbnew
 
+from kicad_versions import VIATYPE_BLIND, VIATYPE_BURIED
+
 
 def main():
     board = pcbnew.LoadBoard(sys.argv[1])
@@ -47,8 +49,8 @@ def main():
         k.SetWidth(pcbnew.F_Cu, mm(v["d"]))
         first, last = v.get("layers", [0, n_cu - 1])
         if (first, last) != (0, n_cu - 1):
-            # blind reaches an outer layer, buried does not (KiCad 10 tells them apart)
-            k.SetViaType(pcbnew.VIATYPE_BLIND if first == 0 or last == n_cu - 1 else pcbnew.VIATYPE_BURIED)
+            # blind reaches an outer layer, buried does not (KiCad 10 tells them apart; 9 has one kind)
+            k.SetViaType(VIATYPE_BLIND if first == 0 or last == n_cu - 1 else VIATYPE_BURIED)
             k.SetLayerPair(cu[first], cu[last])
         k.SetNet(board.FindNet(v["net"]))
         board.Add(k)

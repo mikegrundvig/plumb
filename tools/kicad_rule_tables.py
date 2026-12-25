@@ -539,6 +539,10 @@ class Tables:
             for constraint, field in (("via_diameter", "via_d"), ("hole_size", "via_drill")):
                 rows = table(constraint, "Via", c[field])
                 values = [r[0] for r in rows]
+                if constraint == "via_diameter":
+                    # the smallest via this group may have anywhere: the board's own least, or
+                    # a rule's (what a via shrunk to fit may not go under)
+                    c["min_via"] = max(r[1] for r in rows)
                 by_place = values[:self.places]
                 if any(values[layer * self.places:(layer + 1) * self.places] != by_place for layer in layers):
                     self.trouble("a %s rule gives %s a different via by layer; a via is one size through all its layers"
@@ -552,12 +556,15 @@ class Tables:
                 self.sized[label] = {"track": [t[0] for t in track], "min": [t[1] for t in track],
                                      "max": [t[2] if t[2] is not None else 1e9 for t in track],
                                      "via_d": via["via_d"], "via_drill": via["via_drill"]}
-            # the ring left around the via's hole, place by place
+            # the ring left around the via's hole, place by place; the most asked anywhere is
+            # the least ring a via shrunk to fit keeps
+            c["min_ring"] = 0.0
             for layer in layers:
                 for place in range(self.places):
                     combos = self.certain(place)
                     ring = max(self.ask("annular_width", self.yet("Via", g, layer, areas), None,
                                         self.bds.m_ViasMinAnnularWidth / MM, layer) for areas in combos)
+                    c["min_ring"] = max(c["min_ring"], ring)
                     d, h = via["via_d"][layer * self.places + place], via["via_drill"][layer * self.places + place]
                     if (d - h) / 2 < ring - 1e-9:
                         if len(combos) > 1:

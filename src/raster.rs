@@ -37,6 +37,7 @@ pub struct Obj {
 /// Raster cell values: 0 = free for all, BLOCK = nobody, else net index + 1.
 pub const BLOCK: u16 = 0xFFFF;
 
+#[derive(Clone)]
 pub struct Grid {
     pub g: f64,
     pub x0: f64,
@@ -71,6 +72,42 @@ impl Grid {
     /// Mark every cell within `r` of the shape as usable by `owner` only.
     pub fn stamp(&self, cells: &mut [u16], shape: &Shape, r: f64, owner: u16) {
         self.stamp_in(cells, shape, r, owner, None)
+    }
+
+    /// Mark the cells that count as a net's copper for joining: the cells that lie well inside
+    /// the shape, not every cell in it. KiCad joins copper that overlaps. Two shapes whose marked
+    /// cells are neighbours (side by side or corner to corner, at most g x 1.42 apart) must then
+    /// truly overlap, so each cell is marked only if it lies half that and a little more inside.
+    /// With every cell of the copper marked, copper up to a cell apart read as joined: a via
+    /// 0.02 mm from a pad of its net, the pad's own way to the net never drawn (PCBWorld's LED
+    /// matrix board, 2026-12-03). A track or via too thin to hold a cell that deep keeps the cells
+    /// along its middle, and a pad too small keeps the cells it has: thin copper is not dropped.
+    pub fn stamp_core(&self, cells: &mut [u16], shape: &Shape, owner: u16) {
+        let reach = self.g * std::f64::consts::FRAC_1_SQRT_2;
+        let inset = reach + 0.005;
+        // (a line that is on no grid node still has a cell within `reach` of it)
+        let thin = |half: f64| (half - inset).max(half.min(reach + 1e-6));
+        match shape {
+            Shape::Seg(a, b, hw) => self.stamp(cells, &Shape::Seg(*a, *b, thin(*hw)), 0.0, owner),
+            Shape::Circle(c, r) => self.stamp(cells, &Shape::Circle(*c, thin(*r)), 0.0, owner),
+            Shape::Poly(v) => {
+                let (xa, ya, xb, yb) = self.span(shape.bbox(), 0.0);
+                let mut any = false;
+                for cy in ya.max(self.clip[1])..=(yb + 1).min(self.clip[3]) {
+                    for cx in xa.max(self.clip[0])..=(xb + 1).min(self.clip[2]) {
+                        let c = cy * self.w + cx;
+                        let p = self.center(c);
+                        if crate::geom::in_poly(p, v) && crate::geom::edge_distance(p, shape) >= inset {
+                            cells[c] = owner;
+                            any = true;
+                        }
+                    }
+                }
+                if !any {
+                    self.stamp(cells, shape, 0.0, owner);
+                }
+            }
+        }
     }
 
     /// The same, but only in cells of one kind of place (`only`: the place

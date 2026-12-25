@@ -395,6 +395,7 @@ impl<'a> Job<'a> {
             }
         }
         crate::prof::count("couple: nodes popped", popped);
+        r.work += popped;
         let (_, goal) = best?;
         let mut path = vec![goal];
         while r.node[*path.last().unwrap() as usize].prev != u32::MAX {

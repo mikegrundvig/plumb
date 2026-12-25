@@ -12,6 +12,7 @@ the export: a rule is never answered with a guess.
 import pcbnew
 
 from kicad_rules import AREA_FUNCTIONS, Dim, DictItem, NotUnderstood, Whole, same
+from kicad_versions import VIA_TYPE
 
 MM = 1e6
 PAD_TYPE = {pcbnew.PAD_ATTRIB_PTH: "Through-hole", pcbnew.PAD_ATTRIB_SMD: "SMD",
@@ -25,8 +26,6 @@ PAD_PROPERTY = {pcbnew.PAD_PROP_NONE: "None", pcbnew.PAD_PROP_BGA: "BGA pad",
                 pcbnew.PAD_PROP_FIDUCIAL_LOCAL: "Fiducial, local to footprint",
                 pcbnew.PAD_PROP_TESTPOINT: "Test point pad", pcbnew.PAD_PROP_HEATSINK: "Heatsink pad",
                 pcbnew.PAD_PROP_CASTELLATED: "Castellated pad"}
-VIA_TYPE = {pcbnew.VIATYPE_THROUGH: "Through", pcbnew.VIATYPE_BLIND: "Blind",
-            pcbnew.VIATYPE_BURIED: "Buried", pcbnew.VIATYPE_MICROVIA: "Micro"}
 
 
 class Context:

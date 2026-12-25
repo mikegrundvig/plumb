@@ -18,6 +18,8 @@ pub struct Pours {
     /// Stitch vias added, and islands worth a stitch that no via could reach.
     pub stitches: usize,
     pub unstitched: usize,
+    /// Those islands, each with where it is.
+    pub islands: Vec<crate::model::OutIsland>,
     /// Seeded pour vias found cut off and marked for removal.
     pub dropped: usize,
     /// A node inside each boxed-in piece's copper, with its net.
@@ -72,6 +74,24 @@ impl<'a> Job<'a> {
             stranded += with_copper.saturating_sub(1);
         }
         stranded
+    }
+
+    /// How many pieces the pours' fill is in beyond one each, over all pour
+    /// nets: fill islands large enough to be worth a stitch that no via or
+    /// plated hole ties to the rest. What KiCad's fill shows as a pour in
+    /// pieces, whether or not tracks still join them.
+    pub fn fill_islands(&mut self, st: &State, pour_raster: &HashMap<usize, (usize, Vec<usize>)>) -> usize {
+        let g = &self.router.grid;
+        let whole = [[g.x0, g.y0, g.x0 + g.w as f64 * g.g, g.y0 + g.h as f64 * g.g]];
+        let min_cells = (self.router.par.stitch_min_area / (g.g * g.g)) as usize;
+        let mut islands = 0;
+        for (&i, (ri, zone_layers)) in pour_raster {
+            let net = i as u16 + 1;
+            let view = self.pour_view(st, net, *ri, zone_layers, false);
+            let pieces = self.router.components(&view, net, &whole);
+            islands += pieces.iter().filter(|p| p.len() >= min_cells).count().saturating_sub(1);
+        }
+        islands
     }
 
     /// Give a boxed-in piece of pour copper a connection of its own, now that
@@ -185,6 +205,13 @@ impl<'a> Job<'a> {
                         via_fits as f64 * self.router.grid.g * self.router.grid.g,
                         over_other as f64 * self.router.grid.g * self.router.grid.g
                     );
+                    found.islands.push(crate::model::OutIsland {
+                        net: self.board.nets[i].name.clone(),
+                        layer: island[0] as usize / n,
+                        at,
+                        mm2: island.len() as f64 * self.router.grid.g * self.router.grid.g,
+                        why: (if via_fits == 0 { "a via fits nowhere in it" } else if over_other == 0 { "no other piece of the pour lies over or under it" } else { "no via fits where another piece of the pour lies over or under it" }).to_string(),
+                    });
                     given_up.push(island[0]);
                     continue;
                 };

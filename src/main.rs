@@ -6,30 +6,48 @@
 //! program only tries to be conservative enough to pass it. README.md says
 //! how it works; each module's header says what it holds.
 
+mod assembly;
+mod audit;
+mod breakout;
 mod check;
 mod cli;
 mod constraints;
 mod coarse;
+mod fabfiles;
 mod geom;
+mod guide;
 mod heap;
 mod job;
+mod keyboard;
 mod length;
+mod library;
+mod lookup;
+#[cfg(feature = "mcp")]
+mod jobs;
+mod picture;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod model;
+mod netlist;
 mod pair;
+mod patterns;
+mod pins;
 mod place;
 #[macro_use]
 mod prof;
 mod pour;
 mod raster;
+mod repair;
 mod review;
 mod round;
 mod rules;
 mod run;
+mod schematic;
 mod search;
+mod sexpr;
 mod setup;
 mod shape;
+mod sheet;
 mod spokes;
 #[cfg(test)]
 mod tests;
@@ -39,12 +57,24 @@ mod why;
 
 const HELP: &str = "plumb: place, route and check KiCad boards; KiCad's DRC judges every result.
 
+  plumb lookup symbol|footprint Library:Name | words ...
+      a symbol's pins or a footprint's pads from KiCad's libraries, or the parts the words find
+  plumb review circuit.net [--intent f.toml]
+      the circuit against KiCad's symbols, before there is a board: wrong pins, floating inputs,
+      open-drain outputs with no pull-up, outputs tied together
   plumb build circuit.net|circuit.kicad_sch [--intent f.toml] [--out board.kicad_pcb]
-      a circuit into a board: footprints loaded and wired, outline, layers, pours, net classes
+      a circuit into a board: reviewed first (errors stop it), footprints loaded and wired,
+      outline, layers, pours, net classes
   plumb place board.kicad_pcb|circuit.net [--intent f.toml] [--check] [--fab maker] [router options]
       parts placed as the intent file allows, the board shrunk if asked, then routed and checked
   plumb route board.kicad_pcb [--intent f.toml] [--fab maker] [router options]
       routed in place and checked: KiCad's DRC, the review, the maker's limits
+  plumb fab board.kicad_pcb [--fab maker] [--out folder]
+      the maker's files (Gerbers, drill, placement, parts list) for a board KiCad passes
+  plumb probe board.kicad_pcb items.json [--apply]
+      would these tracks and vias be legal here? KiCad's DRC on a copy says
+  plumb guide [topic]
+      the order of work, and the reference by topic (what the MCP server tells an agent)
   plumb mcp
       the same as MCP tools on stdio (build with --features mcp)
   plumb board.json routed.json [router options]
@@ -63,6 +93,21 @@ fn main() {
     }
     if args.get(1).map(|a| a == "place").unwrap_or(false) {
         std::process::exit(cli::place(&args[2..]));
+    }
+    if args.get(1).map(|a| a == "fab").unwrap_or(false) {
+        std::process::exit(cli::fab(&args[2..]));
+    }
+    if args.get(1).map(|a| a == "probe").unwrap_or(false) {
+        std::process::exit(cli::probe(&args[2..]));
+    }
+    if args.get(1).map(|a| a == "guide").unwrap_or(false) {
+        std::process::exit(guide::run(&args[2..]));
+    }
+    if args.get(1).map(|a| a == "review").unwrap_or(false) {
+        std::process::exit(audit::run(&args[2..]));
+    }
+    if args.get(1).map(|a| a == "lookup").unwrap_or(false) {
+        std::process::exit(lookup::run(&args[2..]));
     }
     if args.get(1).map(|a| a == "mcp").unwrap_or(false) {
         #[cfg(feature = "mcp")]
@@ -91,32 +136,94 @@ fn main() {
     summary(&out);
 }
 
-/// Route a board as the options say: one run, or with --tries the best of
-/// several at once.
+/// Route a board as the options say. With `--breakout 1` the pins of each
+/// dense part are broken out (breakout.rs) when the board has shown it needs
+/// that: every setting routes the board as it is, and only if none completes
+/// it are the breakouts made and some settings routed from them
+/// (`tries::Breakouts::IfShort`). `--breakout 2`: the breakouts first and
+/// every setting from them, for measuring. If the result kept is of the
+/// board with the breakouts on it, what it uses of them is written into it.
 pub fn solve(board: &model::Board, args: &[String]) -> model::Output {
+    let mode = setup::arg(args, "--breakout", 0.0);
+    if mode >= 2.0 {
+        let found = breakout::find(board, args);
+        if !found.tracks.is_empty() || !found.vias.is_empty() {
+            let with = breakout::apply(board, &found);
+            let (mut out, _) = solve_with(board, tries::Breakouts::Every(&with), args);
+            breakout::finish(board, &mut out, found);
+            return out;
+        }
+    } else if mode != 0.0 {
+        let found: std::sync::Mutex<Option<breakout::Breakout>> = std::sync::Mutex::new(None);
+        let make = || {
+            let f = breakout::find(board, args);
+            let with = (!f.tracks.is_empty() || !f.vias.is_empty()).then(|| breakout::apply(board, &f));
+            *found.lock().unwrap() = Some(f);
+            with
+        };
+        let (mut out, used) = solve_with(board, tries::Breakouts::IfShort(&make), args);
+        if used {
+            breakout::finish(board, &mut out, found.into_inner().unwrap().unwrap_or_default());
+        }
+        return out;
+    }
+    solve_plain(board, args)
+}
+
+/// One run, or with --tries the best of several at once.
+pub fn solve_plain(board: &model::Board, args: &[String]) -> model::Output {
+    solve_with(board, tries::Breakouts::No, args).0
+}
+
+/// `solve_plain`, or with the board's breakouts as `with` says: the result,
+/// and whether it is of the board with the breakouts on it.
+fn solve_with(board: &model::Board, with: tries::Breakouts, args: &[String]) -> (model::Output, bool) {
     // --tries N: N runs with different settings at once, the best kept
     // 21 settings by default (as many at once as fit in memory): on 72
     // generated boards with no via in a pad, 67 complete against 61 for one
     // run (2026-11-29); --tries 1 for the quick single run
     let tries = setup::arg(args, "--tries", 21.0) as usize;
-    let out = if tries > 1 {
+    let (out, used) = if tries > 1 {
         let fit = tries::threads_that_fit(board, setup::pick_grid(board).min(setup::arg(args, "--grid", 1.0)));
         let cores = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1);
         let threads = (setup::arg(args, "--threads", 0.0) as usize).max(0);
         let threads = if threads > 0 { threads } else { cores.min(fit) };
-        eprintln!("{} tries with different settings, {} at a time ({} cores, memory for {})", tries.min(tries::VARIANTS.len()), threads.min(tries), cores, fit);
+        let n = tries.min(tries::VARIANTS.len());
+        let group = tries::group_of(board, setup::pick_grid(board).min(setup::arg(args, "--grid", 1.0)), n);
+        let groups = if group < n { format!("; a board this big: {group} of them first, more only if none of those completes it") } else { String::new() };
+        let from = match with {
+            tries::Breakouts::Every(_) => "; every one from the breakouts",
+            tries::Breakouts::IfShort(_) => "; if none completes the board, its dense parts are broken out and some settings routed from there",
+            tries::Breakouts::No => "",
+        };
+        eprintln!("{} tries with different settings, {} at a time ({} cores, memory for {}){}{}", n, threads.min(tries), cores, fit, groups, from);
         let t0 = std::time::Instant::now();
-        let (out, best, lines) = tries::route(board, args, tries, threads);
+        let (out, best, lines, used) = tries::route_mixed(board, with, args, tries, threads);
         for l in &lines {
             eprintln!("{l}");
         }
-        eprintln!("kept try {best}; all tries took {:.1} s", t0.elapsed().as_secs_f64());
-        out
+        eprintln!("kept try {best}{}; all tries took {:.1} s", if used { " from the breakouts" } else { "" }, t0.elapsed().as_secs_f64());
+        (out, used)
     } else {
-        run::route(board, setup::options(args, board))
+        // one run alone: the board as it is; with breakouts asked for and a connection missing,
+        // the board with them too, and the better of the two
+        match with {
+            tries::Breakouts::Every(b) => (run::route(b, setup::options(args, b)), true),
+            tries::Breakouts::No => (run::route(board, setup::options(args, board)), false),
+            tries::Breakouts::IfShort(make) => {
+                let out = run::route(board, setup::options(args, board));
+                match if out.missing > 0 { make() } else { None } {
+                    Some(b) => {
+                        let again = run::route(&b, setup::options(args, &b));
+                        if tries::score(&again).partial_cmp(&tries::score(&out)) == Some(std::cmp::Ordering::Less) { (again, true) } else { (out, false) }
+                    }
+                    None => (out, false),
+                }
+            }
+        }
     };
     prof::report();
-    out
+    (out, used)
 }
 
 /// What the run did and the verdict, on stderr.
@@ -162,5 +269,11 @@ pub fn summary(out: &model::Output) {
     }
     for k in &out.necks {
         eprintln!("  {}: {:.1} mm at {} mm{}", k.net, k.mm, k.width, if out.narrowed.contains(&k.net) { " (narrow away from its pads)" } else { "" });
+    }
+    for v in &out.shrunk_vias {
+        eprintln!("  {}: a {} mm via at ({:.3}, {:.3}), shrunk to fit (its class's is {} mm)", v.net, v.d, v.p[0], v.p[1], v.class_d);
+    }
+    for n in &out.notes {
+        eprintln!("  note: {n}");
     }
 }

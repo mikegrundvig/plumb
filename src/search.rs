@@ -23,12 +23,22 @@ pub struct Found {
     pub goal: Option<usize>,
 }
 
+/// A fit with exactly the margin to spare is a fit. The distance a cell must keep from other
+/// copper is taken this much short, mm (a nanometre, KiCad's own unit), so that a cell at exactly
+/// that distance is not a tie for rounding to settle: a 0.15 mm track at 0.15 mm clearance between
+/// BGA balls 0.47 mm apart has the 0.01 mm margin each side and no more, and was shut out.
+const TIE: f64 = 1e-6;
+
 /// Heap entries with this bit are "finish through a stub", not grid nodes.
 const VIA_STUB: u32 = 1 << 31;
 
+#[derive(Clone)]
 pub struct Params {
     pub margin: f64,
     pub via_cost: f64,
+    /// What each size a via is shrunk by costs on top (in mm of track, as `via_cost`): the
+    /// class's size wherever there is a way that has room for it.
+    pub shrink_cost: f64,
     pub turn_cost: f64,
     /// What a cell held by another net costs at the start (in cells of
     /// track), how fast that grows per pass, and where it stops.
@@ -64,8 +74,18 @@ pub struct Params {
 }
 
 /// The grid, the costs and the search's scratch memory.
+#[derive(Clone)]
 pub struct Router {
     pub grid: Grid,
+    /// The work this run has done: steps of its searches (cells and blocks taken off the heap).
+    /// Not seconds: the same on a busy machine as on an idle one, so what is decided by it
+    /// (`tries.rs`: which settings are stopped early) is decided the same everywhere.
+    pub work: u64,
+    /// The most work this run may do, set by the settings run beside it as they complete the
+    /// board; none: no limit.
+    pub allow: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Past its allowance: every search from here says no way, and the run's result is thrown away.
+    pub stopped: bool,
     pub layers: usize,
     pub par: Params,
     /// Each node's search state, together so a step reads one cache line.
@@ -113,6 +133,9 @@ pub struct Router {
     /// may stand, by the hole-to-hole rule. A path's own vias are not on the
     /// board while it is searched, so the search keeps them apart itself.
     pub via_gap: Vec<f64>,
+    /// By via raster (a class's own size): the rasters of the smaller sizes a via of that
+    /// kind may shrink to where it does not fit, largest first. Empty: it may not shrink.
+    pub smaller: Vec<Vec<usize>>,
     /// What a track costs per cell on each layer: 1 on the front, more on
     /// the back (it cuts the back pour), much more on an inner plane.
     pub layer_cost: Vec<f32>,
@@ -132,6 +155,25 @@ pub struct Router {
     pub neck_epoch: u32,
 }
 
+/// `Router::via_choice`, given the router's `smaller` alone.
+#[inline]
+pub fn via_choice(smaller: &[Vec<usize>], legal: &State, rip: Option<&State>, net: u16, r0: usize, c: usize) -> Option<(usize, usize, bool)> {
+    let free = |st: &State, r: usize| {
+        let v = st.via[r].cells[c];
+        v == 0 || v == net
+    };
+    let small: &[usize] = smaller.get(r0).map(|s| s.as_slice()).unwrap_or(&[]);
+    let size = |k: usize| if k == 0 { r0 } else { small[k - 1] };
+    let first = (0..=small.len()).find(|&k| free(legal, size(k)))?;
+    match rip {
+        None => Some((first, size(first), false)),
+        Some(r) => match (first..=small.len()).find(|&k| free(r, size(k))) {
+            Some(k) => Some((k, size(k), false)),
+            None => Some((first, size(first), true)),
+        },
+    }
+}
+
 /// Where a search may use a narrower track than the class width.
 #[derive(Clone, Copy)]
 pub struct Narrow {
@@ -149,11 +191,16 @@ pub struct NodeState {
     pub dist: f32,
     pub prev: u32,
     pub dir: u8,
+    /// Steps on the way here since the last change of layer (0: the step here was one; 255:
+    /// that many or more, or none). The fine search's alone, as `popped` is.
+    pub since: u8,
+    /// Taken off the heap and its neighbours tried, since it was last reached.
+    pub popped: bool,
 }
 
 impl Default for NodeState {
     fn default() -> Self {
-        NodeState { seen: 0, dist: 0.0, prev: 0, dir: NO_DIR }
+        NodeState { seen: 0, dist: 0.0, prev: 0, dir: NO_DIR, since: 255, popped: false }
     }
 }
 
@@ -193,7 +240,7 @@ impl Router {
 
     pub fn apply(&self, st: &mut State, o: &Obj) {
         let g = &self.grid;
-        let m = self.par.margin;
+        let m = self.par.margin - TIE;
         let owner = if o.owner == 0 { BLOCK } else { o.owner };
         let places = self.rule_places;
         for tr in st.track.iter_mut() {
@@ -267,7 +314,7 @@ impl Router {
         if o.kind == Kind::Copper && o.owner != 0 {
             for l in 0..self.layers {
                 if o.layers & (1 << l) != 0 {
-                    g.stamp(&mut st.core[l], &o.shape, 0.0, o.owner);
+                    g.stamp_core(&mut st.core[l], &o.shape, o.owner);
                 }
             }
             for l in 0..self.layers.saturating_sub(1) {
@@ -482,6 +529,18 @@ impl Router {
         }
     }
 
+    /// The via a net takes at cell `c`, of the kind whose raster at the class's size is `r0`:
+    /// the class's size where that fits on `legal`, else the largest of the smaller sizes
+    /// that does (`smaller`). Where the routed board `rip` has another net in that one's way
+    /// and a smaller size is in nobody's, the smaller one. Returns how many sizes down it
+    /// is, its raster, and whether another net is in its way; None where no size fits.
+    /// (A smaller via fits wherever a larger one does, and whatever fits on the routed board
+    /// fits on the bare one.)
+    #[inline]
+    pub fn via_choice(&self, legal: &State, rip: Option<&State>, net: u16, r0: usize, c: usize) -> Option<(usize, usize, bool)> {
+        via_choice(&self.smaller, legal, rip, net, r0, c)
+    }
+
     /// May a track centre of this net sit in this cell: at the class width,
     /// or at the narrow width where necking is allowed.
     pub fn cell_ok(&self, st: &State, net: u16, l: usize, c: usize, ti: usize, narrow: Option<Narrow>) -> bool {
@@ -498,6 +557,17 @@ impl Router {
         }
     }
 
+    /// Has this run done more work than the settings run beside it allow? Once it has, it stays
+    /// so: its searches say no way, it ends soon, and its result is thrown away (`tries.rs`).
+    pub fn past_allowance(&mut self) -> bool {
+        if !self.stopped {
+            if let Some(a) = &self.allow {
+                self.stopped = self.work > a.load(std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.stopped
+    }
+
     /// A* from one piece of a net to any other piece (as left in `self.comp`
     /// by `components`). `legal` says where a track may go. When `rip` is
     /// given, `legal` is the board with no signals routed, and cells that
@@ -506,8 +576,13 @@ impl Router {
     ///
     /// Under a via budget (`via_left`) a path that takes more new vias than
     /// are left is searched again with vias made dear, then with none.
+    ///
+    /// A run past its allowance of work searches no more (`past_allowance`).
     #[allow(clippy::too_many_arguments)]
     pub fn search(&mut self, legal: &State, cur: &State, rip: Option<&State>, net: u16, ti: usize, narrow: Option<Narrow>, vis: &[usize], src: &[u32], src_id: u32, others: &[Vec<u32>], stubs: &StubSet) -> Option<Found> {
+        if self.past_allowance() {
+            return None;
+        }
         let n = self.grid.n;
         if self.turn_max < 4 {
             // The search keeps one way of arriving per cell, so now and then a
@@ -679,6 +754,15 @@ impl Router {
             let (a, b) = (boxes[best.1], boxes.remove(best.1 + 1));
             boxes[best.1] = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
         }
+        // a box inside another is never the nearer of the two, so it is not asked (a pad's stub
+        // goals are points inside its own piece's box: a two-pad net had a box and a point or
+        // more for every cell's estimate); the estimate is the same
+        let all = boxes.clone();
+        let mut k = 0;
+        boxes.retain(|b| {
+            k += 1;
+            !all.iter().enumerate().any(|(j, o)| j != k - 1 && o[0] <= b[0] && o[1] <= b[1] && o[2] >= b[2] && o[3] >= b[3] && (o != b || j < k - 1))
+        });
         let pair: &[u32] = &self.pair;
         let (pair_epoch, pair_on) = (self.pair_epoch, self.pair_on);
         let gain = self.par.pair_gain as f32;
@@ -722,10 +806,7 @@ impl Router {
             if !ok(l, c) {
                 continue;
             }
-            self.node[node as usize].seen = ep;
-            self.node[node as usize].dist = 0.0;
-            self.node[node as usize].prev = u32::MAX;
-            self.node[node as usize].dir = NO_DIR;
+            self.node[node as usize] = NodeState { seen: ep, dist: 0.0, prev: u32::MAX, dir: NO_DIR, since: 255, popped: false };
             heap.push(heur(c), node);
         }
         // a stub lets the path begin at a pad's exact centre and join the grid here
@@ -735,10 +816,7 @@ impl Router {
             if !ok(l, c) || self.node[node as usize].seen == ep {
                 continue;
             }
-            self.node[node as usize].seen = ep;
-            self.node[node as usize].dist = cost;
-            self.node[node as usize].prev = u32::MAX;
-            self.node[node as usize].dir = NO_DIR;
+            self.node[node as usize] = NodeState { seen: ep, dist: cost, prev: u32::MAX, dir: NO_DIR, since: 255, popped: false };
             heap.push(cost + heur(c), node);
             start_at.insert(node, idx);
         }
@@ -746,12 +824,31 @@ impl Router {
         for &(node, cost, idx) in &stubs.goals {
             goal_at.entry(node).or_default().push((cost, idx));
         }
+        // (the nodes that have a stub goal, in order: asked at every pop, and a hash of the node
+        // for each was a twentieth of the search's time for the few pops that are one)
+        let mut goal_nodes: Vec<u32> = goal_at.keys().copied().collect();
+        goal_nodes.sort_unstable();
         let mut stub_goals: Vec<(u32, usize)> = Vec::new();
         let mut goal_stub = None;
         let via_cost = (self.par.via_cost / self.grid.g) as f32 * self.via_scale;
+        let shrink_cost = (self.par.shrink_cost / self.grid.g) as f32;
         let turn = self.par.turn_cost as f32;
         let mut goal = None;
         let (corr_on, corr, corr_w, corr_ep) = (self.corridor_on, &self.coarse.corridor, self.coarse.w, self.coarse.corridor_epoch);
+        // Each node keeps how many steps back its way last changed layer (`since`), so that the look
+        // back along the way for a layer change too near a new via (below) is made only where
+        // there is one to find: it was made at every pop, up to twice the reach in steps, a
+        // fourteenth of a run's time (2026-12-05).
+        //
+        // A node's `since` is never more than the truth of the way it now has, and the look is
+        // left out only where `since` says no layer change is in reach, so leaving it out is
+        // always right. What could break that: a node reached again more cheaply after its
+        // neighbours were tried from it (two sums a rounding apart do it often), by a way whose
+        // last layer change is nearer than the old way's: the nodes after it would then say more
+        // than the truth. From the first time that happens in a search the look is made every
+        // time, as before. (A cheaper way whose layer change is no nearer leaves them saying
+        // the truth or less.)
+        let mut reopened = false;
         let mut popped = 0u64;
         while let Some((f, node)) = heap.pop() {
             popped += 1;
@@ -771,7 +868,9 @@ impl Router {
                 goal = Some(node);
                 break;
             }
-            if let Some(list) = goal_at.get(&node) {
+            self.node[u].popped = true;
+            let since_here = self.node[u].since;
+            if let Some(list) = goal_nodes.binary_search(&node).ok().and_then(|_| goal_at.get(&node)) {
                 for &(cost, idx) in list {
                     stub_goals.push((node, idx));
                     heap.push(d + cost, VIA_STUB | (stub_goals.len() - 1) as u32);
@@ -779,6 +878,25 @@ impl Router {
             }
             let (cx, cy) = ((c % gw) as i32, (c / gw) as i32);
             let lf = self.layer_cost[l];
+            // This layer's part of each raster the eight neighbours are asked of, found once a pop
+            // (`ok` and `extra` below, written out: they found each raster's layer again for every
+            // neighbour; the same tests and the same sums in the same order).
+            let lt: &[u16] = &tr.cells[l];
+            let rt: Option<&[u16]> = rip.map(|r| r.track[ti].cells[l].as_slice());
+            let ln: Option<&[u16]> = narrow.map(|nr| legal.track[nr.raster].cells[l].as_slice());
+            let rn: Option<&[u16]> = match (rip, narrow) {
+                (Some(r), Some(nr)) => Some(r.track[nr.raster].cells[l].as_slice()),
+                _ => None,
+            };
+            let anywhere = narrow.map_or(false, |nr| nr.anywhere);
+            let (hl, nl, pl) = (&hist[l * n..(l + 1) * n], &neck[l * n..(l + 1) * n], &pair[l * n..(l + 1) * n]);
+            let dc = self.dir_cost[l];
+            let here_dir = self.node[u].dir;
+            // may a narrow track of the net stand in this cell of that raster?
+            let necked = |cells: &[u16], nc: usize| {
+                let q = cells[nc];
+                (q == 0 || q == net) && (anywhere || nl[nc] == nep)
+            };
             for (k, (dx, dy)) in DIRS.iter().enumerate() {
                 let (nx, ny) = (cx + dx, cy + dy);
                 if nx < 0 || ny < 0 || nx >= w || ny >= h {
@@ -788,12 +906,13 @@ impl Router {
                 if corr_on && corr[(ny as usize / crate::coarse::K) * corr_w + nx as usize / crate::coarse::K] != corr_ep {
                     continue;
                 }
-                if !ok(l, nc) {
+                let wide = lt[nc] == 0 || lt[nc] == net;
+                if !wide && !ln.map_or(false, |cells| necked(cells, nc)) {
                     continue;
                 }
                 if self.turn_max < 4 {
-                    if self.node[u].dir != NO_DIR {
-                        let turn = (self.node[u].dir as i32 - k as i32).abs();
+                    if here_dir != NO_DIR {
+                        let turn = (here_dir as i32 - k as i32).abs();
                         if turn.min(8 - turn) > self.turn_max as i32 {
                             continue;
                         }
@@ -803,15 +922,19 @@ impl Router {
                     }
                 }
                 let step = if dx * dy != 0 { 1.4142 } else { 1.0 };
-                let bend = if self.node[u].dir != NO_DIR && self.node[u].dir != k as u8 { turn } else { 0.0 };
+                let bend = if here_dir != NO_DIR && here_dir != k as u8 { turn } else { 0.0 };
                 let v = l * n + nc;
-                let beside = if pair_on && pair[v] == pair_epoch { gain } else { 1.0 };
-                let nd = d + step * lf * beside * self.dir_cost[l][k] + bend + extra(l, nc);
+                let beside = if pair_on && pl[nc] == pair_epoch { gain } else { 1.0 };
+                let thin = if wide { 0.0 } else { neck_cost };
+                let more = match rt {
+                    Some(rt) => thin + hl[nc] + if rt[nc] == 0 || rt[nc] == net || rn.map_or(false, |cells| necked(cells, nc)) { 0.0 } else { pres },
+                    None => thin,
+                };
+                let nd = d + step * lf * beside * dc[k] + bend + more;
                 if self.node[v].seen != ep || nd < self.node[v].dist {
-                    self.node[v].seen = ep;
-                    self.node[v].dist = nd;
-                    self.node[v].prev = node;
-                    self.node[v].dir = k as u8;
+                    let since = since_here.saturating_add(1);
+                    reopened |= self.node[v].seen == ep && self.node[v].popped && since < self.node[v].since;
+                    self.node[v] = NodeState { seen: ep, dist: nd, prev: node, dir: k as u8, since, popped: false };
                     heap.push(nd + heur(nc), v as u32);
                 }
             }
@@ -824,10 +947,13 @@ impl Router {
                 let step = if cur.linked(net, l, l2, c) {
                     0.5
                 } else {
-                    let raster = vis[self.span_for[l][l2]];
-                    if self.no_vias || !(legal.via[raster].cells[c] == 0 || legal.via[raster].cells[c] == net) {
+                    if self.no_vias {
                         continue;
                     }
+                    // (its class's size, or a smaller one where that does not fit and it may shrink)
+                    let Some((down, raster, fought)) = self.via_choice(legal, rip, net, vis[self.span_for[l][l2]], c) else {
+                        continue;
+                    };
                     // not within the hole rule of a layer change earlier on this path
                     // (CM5: two vias 0.39 mm apart, a 0.35 mm step between them)
                     let gap = self.via_gap.get(raster).copied().unwrap_or(0.0);
@@ -835,7 +961,9 @@ impl Router {
                     let here = self.grid.center(c);
                     let (mut at, mut back) = (node, 0);
                     let mut close = false;
-                    while back < reach * 2 && self.node[at as usize].prev != u32::MAX {
+                    // (no change of layer within the steps looked back over: nothing to find)
+                    let look = reopened || (since_here as usize) < reach * 2;
+                    while look && back < reach * 2 && self.node[at as usize].prev != u32::MAX {
                         let before = self.node[at as usize].prev;
                         if before as usize / n != at as usize / n {
                             let p = self.grid.center(at as usize % n);
@@ -850,19 +978,13 @@ impl Router {
                     if close {
                         continue;
                     }
-                    via_cost
-                        + match rip {
-                            Some(r) if !(r.via[raster].cells[c] == 0 || r.via[raster].cells[c] == net) => pres * 6.0,
-                            _ => 0.0,
-                        }
+                    via_cost + down as f32 * shrink_cost + if fought { pres * 6.0 } else { 0.0 }
                 };
                 let nd = d + step + extra(l2, c);
                 let v = l2 * n + c;
                 if self.node[v].seen != ep || nd < self.node[v].dist {
-                    self.node[v].seen = ep;
-                    self.node[v].dist = nd;
-                    self.node[v].prev = node;
-                    self.node[v].dir = NO_DIR;
+                    reopened |= self.node[v].seen == ep && self.node[v].popped && self.node[v].since > 0;
+                    self.node[v] = NodeState { seen: ep, dist: nd, prev: node, dir: NO_DIR, since: 0, popped: false };
                     heap.push(nd + heur(c), v as u32);
                 }
             }
@@ -870,6 +992,7 @@ impl Router {
         self.hval = hval;
         self.hseen = hseen;
         crate::prof::count("search: nodes popped", popped);
+        self.work += popped;
         if goal.is_none() {
             crate::prof::count("search: no way (searches)", 1);
             crate::prof::count("search: no way (nodes popped)", popped);

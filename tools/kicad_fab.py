@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""A board maker's published limits as a floor on a KiCad board's rules:
+"""A board maker's published limits, or the board's own, as a floor on a
+KiCad board's rules:
 
-    kicad_fab.py board.kicad_pcb maker fab_presets.json
+    kicad_fab.py board.kicad_pcb maker|- fab_presets.json [unplaced] [--limits own.json]
 
+`--limits`: the board's own minimums (the intent file's [limits], KiCad's
+names for them), with a maker (the larger of the two) or with none ("-").
 The project file beside the board (board.kicad_pro) has its board-setup
 minimums and its net classes raised to the maker's limits for the board's
 copper layer count, never lowered, so the router and KiCad's DRC both work
@@ -58,12 +61,15 @@ def touches(a, b):
     return a.OutlineCount() > 0
 
 
-def clashes(board, pad, pads, err):
+def clashes(board, pad, pads, err, unplaced=False):
     """What this pad, widened, would now come too near: another net's copper
     by the clearance KiCad's rules give the two; any other hole by the hole
     clearance; another net's solder-mask opening (a mask bridge). Its name,
-    or None."""
+    or None. On a board whose parts are not yet placed, only its own
+    footprint's pads are looked at: where the others stand means nothing yet."""
     ds = board.GetDesignSettings()
+    if unplaced:
+        pads = [(fp, other) for fp, other in pads if fp is pad.GetParentFootprint() or fp.GetReference() == pad.GetParentFootprint().GetReference()]
     same = lambda item: pad.GetNetCode() and item.GetNetCode() == pad.GetNetCode()
     for layer in (l for l in board.GetEnabledLayers().CuStack() if pad.IsOnLayer(l)):
         for fp, other in pads:
@@ -102,19 +108,37 @@ def clashes(board, pad, pads, err):
 
 def main():
     path, maker, presets_path = sys.argv[1], sys.argv[2], sys.argv[3]
+    # a board just built from a circuit, its parts in a pile beside it: what lies between
+    # one footprint and another is not measured (`place` measures again once they are placed)
+    unplaced = "unplaced" in sys.argv[4:]
+    own = {}
+    if "--limits" in sys.argv[4:]:
+        with open(sys.argv[sys.argv.index("--limits") + 1]) as f:
+            own = json.load(f)
     with open(presets_path) as f:
         presets = json.load(f)
-    if maker not in presets or maker.startswith("_"):
-        known = ", ".join(k for k in presets if not k.startswith("_"))
-        print(json.dumps({"error": "no preset for %r (known: %s)" % (maker, known)}))
-        sys.exit(1)
-    p = presets[maker]
     board = pcbnew.LoadBoard(path)
     layers = board.GetCopperLayerCount()
-    limits = p["layers"].get(str(layers))
-    if limits is None:
-        print(json.dumps({"error": "%s publishes no limits for %d copper layers (has: %s)" % (p["name"], layers, ", ".join(p["layers"]))}))
-        sys.exit(1)
+    if maker == "-":
+        # no maker: the board's own minimums alone
+        p = {"name": "the intent file", "source": "the intent file's [limits]", "read": None}
+        maker, limits = None, {}
+    else:
+        if maker not in presets or maker.startswith("_"):
+            known = ", ".join(k for k in presets if not k.startswith("_"))
+            print(json.dumps({"error": "no preset for %r (known: %s)" % (maker, known)}))
+            sys.exit(1)
+        p = dict(presets[maker])
+        limits = p["layers"].get(str(layers))
+        if limits is None:
+            print(json.dumps({"error": "%s publishes no limits for %d copper layers (has: %s)" % (p["name"], layers, ", ".join(p["layers"]))}))
+            sys.exit(1)
+        limits = dict(limits)
+        if own:
+            p["name"] += " and the intent file"
+            p["source"] += "; the intent file's [limits]"
+    for key, least in own.items():
+        limits[key] = max(limits.get(key, 0.0), least)
     pro_path = os.path.splitext(path)[0] + ".kicad_pro"
     try:
         with open(pro_path) as f:
@@ -170,7 +194,7 @@ def main():
                 continue
             name = "%s.%s" % (fp.GetReference(), pad.GetNumber())
             pad.SetSize(pcbnew.F_Cu, need)
-            clash = clashes(board, pad, pads, err)
+            clash = clashes(board, pad, pads, err, unplaced)
             if clash:
                 pad.SetSize(pcbnew.F_Cu, size)
                 fixed.append({"pad": name, "what": "ring not widened", "why": "no room: it would come within %s's clearance" % clash})
@@ -205,7 +229,7 @@ def main():
             name = "%s.%s" % (fp.GetReference(), pad.GetNumber())
             pos = pad.GetPosition()
             plated = pad.GetAttribute() == pcbnew.PAD_ATTRIB_PTH
-            holes.append((name, pos.x / MM, pos.y / MM, drill / 2, plated))
+            holes.append((name, pos.x / MM, pos.y / MM, drill / 2, plated, fp.GetReference()))
             if not plated:
                 if "npth_min" in limits and drill < limits["npth_min"] - 1e-9:
                     findings.append({"pad": name, "what": "non-plated hole", "mm": round(drill, 3), "needs": limits["npth_min"]})
@@ -226,7 +250,7 @@ def main():
         for i in range(len(holes)):
             a = holes[i]
             for b in holes[i + 1:]:
-                if not (a[4] and b[4]):
+                if not (a[4] and b[4]) or (unplaced and a[5] != b[5]):
                     continue
                 d = math.hypot(a[1] - b[1], a[2] - b[2]) - a[3] - b[3]
                 if d < gap - 1e-9:

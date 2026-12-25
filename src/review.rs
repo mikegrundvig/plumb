@@ -49,10 +49,78 @@ pub fn is_rail(name: &str, listed: &[String]) -> bool {
     (0..b.len()).any(|i| b[i] == b'V' && i > 0 && b[i - 1].is_ascii_digit())
 }
 
+/// A net that is one IC pin's own supply, by what is on it and not by its
+/// name: pins of one IC (a U or IC part of five pads or more) and two-pad C
+/// parts whose other pad is ground, and nothing else. An internal regulator's
+/// output (a CH340C's V3, an RP2040's VREG_VOUT) is such a net: its cap
+/// belongs at that pin as a rail's decoupling cap does (a trial run's V3 cap
+/// stood 5.3 mm off and the review passed, 2026-12-02).
+pub fn pin_supply(board: &Board, net: usize) -> bool {
+    let digit_after = |r: &str, pre: &str| r.starts_with(pre) && r[pre.len()..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+    let pads_of = |r: &str| board.pads.iter().filter(|p| p.reference == r).collect::<Vec<&Pad>>();
+    let (mut ic, mut caps): (Option<&str>, usize) = (None, 0);
+    for p in board.pads.iter().filter(|p| p.net == Some(net)) {
+        let r = p.reference.as_str();
+        let all = pads_of(r);
+        if (digit_after(r, "U") || digit_after(r, "IC")) && all.len() >= 5 {
+            if ic.is_some_and(|x| x != r) || !supply_pin(board, p) {
+                return false;
+            }
+            ic = Some(r);
+        } else if digit_after(r, "C") && all.len() == 2 && all.iter().any(|q| q.net != Some(net) && q.net.map(|i| is_ground(&board.nets[i].name)).unwrap_or(false)) {
+            caps += 1;
+        } else {
+            return false;
+        }
+    }
+    ic.is_some() && caps > 0
+}
+
+/// A net a decoupling capacitor is measured on: a rail by its name or the intent's list, one IC
+/// pin's own supply (`pin_supply`), or a net an IC's pin typed as a power input is on, whatever
+/// it is called. The last is what the circuit review counts by, and the board review did not: a
+/// Hall sensor's VCC on a net named VHALL, fed through a diode, had "2 capacitors to ground for
+/// 1 IC" in one review and "nothing to measure" in the other (2026-12-09).
+pub fn supply_net(board: &Board, net: usize, rails: &[String]) -> bool {
+    let digit_after = |r: &str, pre: &str| r.starts_with(pre) && r[pre.len()..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+    let name = &board.nets[net].name;
+    is_rail(name, rails)
+        || pin_supply(board, net)
+        || board.pads.iter().any(|p| p.net == Some(net) && (digit_after(&p.reference, "U") || digit_after(&p.reference, "IC")) && p.pin_type.as_deref().is_some_and(|t| t.split('+').next() == Some("power_in")))
+}
+
 /// A net that is ground, by its name.
 pub fn is_ground(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     n.contains("GND") || n == "VSS" || n == "0V"
+}
+
+/// The copper plated into a via's barrel, mm (25 um: the usual minimum),
+/// and how far apart two vias of a net may be and still share its current.
+const VIA_PLATING: f64 = 0.025;
+const VIAS_SHARE: f64 = 1.5;
+/// The largest drill the router gives a via for a current, mm. A net that
+/// needs more needs vias side by side, which the router does not add: the
+/// review says where.
+pub const MOST_DRILL: f64 = 1.0;
+
+/// What a via's barrel carries, as the width of a track of the board's
+/// copper: its circumference, of the plating's thickness.
+fn barrel_as_track(drill: f64, oz: f64) -> f64 {
+    std::f64::consts::PI * drill * VIA_PLATING / (0.035 * oz)
+}
+
+/// The via a net takes: its class's (diameter, drill), drilled larger where
+/// the barrel would carry less than the net's current needs, in steps of
+/// 0.05 mm up to `MOST_DRILL`, the ring round the hole as wide as it was.
+pub fn via_for(net: &Net, d: f64, drill: f64) -> (f64, f64) {
+    match net.carry_drill {
+        Some(need) if need > drill + 1e-9 => {
+            let to = (((need / 0.05 - 1e-6).ceil() * 5.0).round() / 100.0).min(MOST_DRILL).max(drill);
+            (((d + to - drill) * 1000.0).round() / 1000.0, to)
+        }
+        _ => (d, drill),
+    }
 }
 
 /// A track this short ending in one of its net's pads is the pad's way in.
@@ -143,14 +211,18 @@ pub fn review(board: &Board, out: &Output, intent: &Constraints) -> Vec<Check> {
         current(board, out, intent),
         planes(board, out),
         exposed_pads(board, out),
-        pairs(out),
+        pairs(board, out),
         sharp_corners(board, out),
     ]
 }
 
+/// The rule an `[[accept]]` names for a pin the decoupling check should not count: `at` is the
+/// pin as the check names it (`U1.7`).
+pub const ACCEPT_DECOUPLING: &str = "decoupling_distance";
+
 /// A via in a small solder pad draws the solder down the hole.
 fn vias_in_pads(board: &Board, out: &Output) -> Check {
-    let exposed: Vec<usize> = crate::setup::exposed_pads(board).into_iter().map(|(k, _)| k).collect();
+    let exposed = crate::setup::thermal_pads(board);
     let mut items = Vec::new();
     for (net, p, l0, l1) in all_vias(board, out) {
         for (k, pad) in board.pads.iter().enumerate() {
@@ -164,16 +236,52 @@ fn vias_in_pads(board: &Board, out: &Output) -> Check {
     }
     let n = items.len();
     if n == 0 {
-        Check::new("vias_in_pads", "pass", "no via in a surface pad (exposed pads excepted)".into(), items)
+        Check::new("vias_in_pads", "pass", "no via in a surface pad (thermal pads excepted)".into(), items)
     } else {
         Check::new("vias_in_pads", "fail", format!("{n} via{} in surface pads: solder runs down an open via", if n == 1 { "" } else { "s" }), items)
     }
 }
 
-/// Every power pin of an IC with a small decoupling cap close by. A cap is
-/// a two-pad C part from a rail (`is_rail`) to ground; small = no bigger than an 0805
-/// (bigger ones are bulk, and may stand anywhere on the rail); an IC is a U
-/// part of five pads or more.
+/// Every power pin of an IC or a regulator with a small capacitor close by. A cap is
+/// a two-pad C part from a rail (`is_rail`) to ground; small = no bigger than a 1210
+/// (bigger ones are bulk, and may stand anywhere on the rail); an IC or a regulator is
+/// a U part of three pads or more. A regulator's input and output capacitors are held
+/// to the same distance as an IC's: a three-pin regulator (four pads, with its tab) was
+/// not looked at, and one stood with its capacitors 17 and 30 mm off and nothing said
+/// (an agent's sensor board, 2026-12-05).
+/// The largest courtyard (mm2) of a capacitor that counts as one at a pin: a 1210's.
+const SMALL_CAP: f64 = 17.0;
+
+/// Is this pad a pin the board says is a signal (an input, an output, an open collector), and
+/// so no supply pin whatever net it is on?
+/// A pin the decoupling check counts as one that may draw supply current: not a signal pin,
+/// and not a pin typed passive on a part whose symbol types its supply pins as power inputs.
+/// Such a symbol has told its supply pins from the rest, and a passive pin of it on a rail or
+/// on a capacitor of its own is a reference, a filter or a timing pin: a timer's control
+/// voltage pin was "a power pin" on two rounds' boards (2026-12-09). A pin of no known type
+/// counts, and so does a passive pin of a symbol that types no pin as a power input.
+pub fn supply_pin(board: &Board, p: &Pad) -> bool {
+    let kind = |q: &Pad| q.pin_type.as_deref().map(|t| t.split('+').next().unwrap_or("").to_string());
+    if signal_pin(p) {
+        return false;
+    }
+    !(kind(p).as_deref() == Some("passive") && board.pads.iter().any(|q| q.reference == p.reference && kind(q).as_deref() == Some("power_in")))
+}
+
+/// A net counted as a supply only because one IC pin and capacitors to ground are all that is
+/// on it (`pin_supply`), with no rail's name and no pin typed as a power input: an internal
+/// regulator's pin looks so, and so does a timing or filter capacitor's.
+pub fn supply_by_shape_only(board: &Board, net: usize, rails: &[String]) -> bool {
+    let digit_after = |r: &str, pre: &str| r.starts_with(pre) && r[pre.len()..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+    !is_rail(&board.nets[net].name, rails)
+        && !board.pads.iter().any(|p| p.net == Some(net) && (digit_after(&p.reference, "U") || digit_after(&p.reference, "IC")) && p.pin_type.as_deref().is_some_and(|t| t.split('+').next() == Some("power_in")))
+        && pin_supply(board, net)
+}
+
+pub fn signal_pin(p: &Pad) -> bool {
+    p.pin_type.as_deref().is_some_and(|t| matches!(t.split('+').next().unwrap_or(""), "input" | "output" | "bidirectional" | "tri_state" | "open_collector" | "open_emitter"))
+}
+
 fn decoupling(board: &Board, intent: &Constraints) -> Check {
     let limit = intent.review.decap_within;
     let fp_area = |r: &str| {
@@ -193,7 +301,7 @@ fn decoupling(board: &Board, intent: &Constraints) -> Check {
     let mut caps: Vec<(&Pad, usize)> = Vec::new();
     let mut rails: Vec<usize> = Vec::new();
     for f in &board.footprints {
-        if !starts(&f.reference, "C") || fp_area(&f.reference).map(|a| a > 7.5).unwrap_or(true) {
+        if !starts(&f.reference, "C") || fp_area(&f.reference).map(|a| a > SMALL_CAP).unwrap_or(true) {
             continue;
         }
         let ps: Vec<&Pad> = pads_of(&f.reference);
@@ -204,7 +312,7 @@ fn decoupling(board: &Board, intent: &Constraints) -> Check {
         let ground = |n: Option<usize>| n.map(|i| is_ground(&board.nets[i].name)).unwrap_or(false);
         for (k, p) in ps.iter().enumerate() {
             if let (Some(i), true) = (p.net, ground(nets[1 - k])) {
-                if !is_ground(&board.nets[i].name) && is_rail(&board.nets[i].name, &intent.review.rails) {
+                if !is_ground(&board.nets[i].name) && supply_net(board, i, &intent.review.rails) {
                     caps.push((p, i));
                     if !rails.contains(&i) {
                         rails.push(i);
@@ -214,33 +322,88 @@ fn decoupling(board: &Board, intent: &Constraints) -> Check {
         }
     }
     let mut items = Vec::new();
-    let mut far = 0;
+    let (mut far, mut accepted) = (0, 0);
     for f in &board.footprints {
-        if !(starts(&f.reference, "U") || starts(&f.reference, "IC")) || pads_of(&f.reference).len() < 5 {
+        if !(starts(&f.reference, "U") || starts(&f.reference, "IC")) || pads_of(&f.reference).len() < 3 {
             continue;
         }
-        for pin in pads_of(&f.reference).into_iter().filter(|p| p.net.map(|i| rails.contains(&i)).unwrap_or(false)) {
+        // each pin once: a pin that is two pads (a regulator's middle lead and its tab, one
+        // number) is as near its cap as the nearer of them
+        // (not a pin the board says is a signal: an input tied to a rail, a USB controller's VBUS
+        // sense pin, draws no supply current and wants no capacitor; flagged on two rounds'
+        // keypads and waved off each time, 2026-12-06. A pin of no known type, a power pin and a
+        // passive one all count.)
+        let on_rails: Vec<&Pad> = pads_of(&f.reference).into_iter().filter(|p| p.net.map(|i| rails.contains(&i)).unwrap_or(false) && supply_pin(board, p)).collect();
+        let mut numbers: Vec<&str> = Vec::new();
+        for pin in &on_rails {
+            if numbers.contains(&pin.num.as_str()) {
+                continue;
+            }
+            numbers.push(pin.num.as_str());
             let i = pin.net.unwrap();
-            let at = pad_centre(pin);
-            let nearest = caps.iter().filter(|(_, n)| *n == i).map(|(c, _)| (dist(pad_centre(c), at), c.reference.clone())).min_by(|a, b| a.0.total_cmp(&b.0));
+            let nearest = on_rails
+                .iter()
+                .filter(|p| p.num == pin.num && p.net == pin.net)
+                .flat_map(|p| caps.iter().filter(|(_, n)| *n == i).map(move |(c, _)| (dist(pad_centre(c), pad_centre(p)), c.reference.clone())))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
             let (d, cap) = match nearest {
                 Some((d, c)) => (d, c),
                 None => continue,
             };
             let ok = d <= limit + 1e-9;
-            if !ok {
+            // a pin that is no supply to decouple (a controller's VBUS sense pin), said so in the
+            // intent file: listed with its reason, and not counted
+            let meant = intent.accept.iter().find(|a| a.rule == ACCEPT_DECOUPLING && a.at == name(pin));
+            if !ok && meant.is_none() {
                 far += 1;
             }
-            items.push(json!({ "pin": name(pin), "net": board.nets[i].name, "nearest_cap": cap, "mm": round(d), "ok": ok }));
+            let mut item = json!({ "pin": name(pin), "net": board.nets[i].name, "nearest_cap": cap, "mm": round(d), "ok": ok });
+            // (why a pin with no supply's name or type is here: "every decoupling cap within
+            // 3 mm" counted a PWM chip's timing capacitor, and the report repeated it)
+            if supply_by_shape_only(board, i, &intent.review.rails) {
+                item["counted_because"] = json!("the only things on its net are this pin and capacitors to ground, and its symbol types it as nothing: an internal regulator's pin looks so, and so does a timing or filter capacitor's, which is no decoupling (accept it then, so that it is not counted)");
+            }
+            if let (false, Some(a)) = (ok, meant) {
+                item["accepted"] = json!(a.reason);
+                accepted += 1;
+            }
+            items.push(item);
         }
     }
-    if items.is_empty() {
-        return Check::new("decoupling", "pass", "no IC power pin with a small decoupling cap on its rail".into(), items);
+    // an accept that waves off nothing: the pin is near enough now, is not counted (a signal pin),
+    // or is not there. Said, so that a reason written for an earlier board does not stay in the
+    // intent file as if it still explained something (two were left stale, 2026-12-06).
+    let idle: Vec<String> = intent
+        .accept
+        .iter()
+        .filter(|a| a.rule == ACCEPT_DECOUPLING && !items.iter().any(|i| i["pin"] == json!(a.at) && i.get("accepted").is_some()))
+        .map(|a| a.at.clone())
+        .collect();
+    // (apart: a pin that has its cap near in this placement, where the accept does nothing and
+    // costs nothing, and a pin this check does not count. "Take it out of the intent file" for
+    // the first was a change to the intent after a board that was done, and so another
+    // placement, which may put the cap off again; four such on one board, 2026-12-09)
+    let (near_now, uncounted): (Vec<String>, Vec<String>) = idle.iter().cloned().partition(|at| items.iter().any(|i| i["pin"] == json!(at) && i["ok"] == json!(true)));
+    let mut stale = String::new();
+    if !near_now.is_empty() {
+        stale += &format!("; [[accept]] rule = \"{ACCEPT_DECOUPLING}\" at {} waves off nothing in this placement (the pin has its cap near enough): nothing to do, it may stay, and a placement that leaves the cap further off would use it", near_now.join(", "));
+    }
+    if !uncounted.is_empty() {
+        stale += &format!("; [[accept]] rule = \"{ACCEPT_DECOUPLING}\" at {} names no pin this check counts (a signal pin, or not there): it does nothing, and can go when the intent is next changed", uncounted.join(", "));
+    }
+    for at in &idle {
+        items.push(json!({ "pin": at, "accept_not_needed": true }));
+    }
+    if items.len() == idle.len() {
+        // (nothing was measured: said so, and not as a pass that reads like a finding)
+        return Check::new("decoupling", "skip", format!("nothing to measure: no IC or regulator has a supply pin on a rail that a small capacitor to ground is on{stale}"), items);
     }
     if far == 0 {
-        Check::new("decoupling", "pass", format!("every IC power pin has a small cap within {limit} mm"), items)
+        Check::new("decoupling", "pass", format!("every IC power pin has a small cap within {limit} mm{}{stale}", if accepted > 0 { format!(", but for {accepted} accepted in the intent file") } else { String::new() }), items)
     } else {
-        Check::new("decoupling", "warn", format!("{far} IC power pin{} with no small cap within {limit} mm (pad centre to pad centre)", if far == 1 { "" } else { "s" }), items)
+        // (what to do, and for which: an agent held the two caps named, and the next placement
+        // moved three others; 16 nears over two more placements, 2026-12-09)
+        Check::new("decoupling", "warn", format!("{far} IC power pin{} with no small cap within {limit} mm (pad centre to pad centre: the cap's pad on the pin's net){stale}. A cap is started at its pin and not held there: a [[near]] holds one (part = the cap, to = the pin, within = {limit}), and one for each pin in `items` with its `nearest_cap`, not only the pins that are short now, keeps the next placement from moving the others. A pin that is no supply to decouple is waved off with an [[accept]] of this rule at the pin; route_board on the placed board then shows it in seconds, its copper kept, with no new placement", if far == 1 { "" } else { "s" }), items)
     }
 }
 
@@ -253,14 +416,17 @@ pub fn width_for(amps: f64, temp_rise: f64, oz: f64, outer: bool) -> f64 {
 }
 
 /// Set each net's `carry` from the intent file's currents: the outer-layer
-/// width IPC-2221 asks (an inner layer asks more, and the review says so).
+/// width IPC-2221 asks (an inner layer asks more, and the review says so);
+/// and `carry_drill`, the drill whose barrel carries as much.
 pub fn carry(board: &mut Board, intent: &Constraints) {
     for c in &intent.current {
         let w = width_for(c.amps, intent.review.temp_rise, intent.review.copper_oz, true);
         for i in 0..board.nets.len() {
             if crate::setup::named(board, i, &c.nets) {
                 let net = &mut board.nets[i];
-                net.carry = Some(net.carry.unwrap_or(0.0).max(w));
+                let w = net.carry.unwrap_or(0.0).max(w);
+                net.carry = Some(w);
+                net.carry_drill = Some(w / barrel_as_track(1.0, intent.review.copper_oz));
             }
         }
     }
@@ -277,11 +443,15 @@ fn current(board: &Board, out: &Output, intent: &Constraints) -> Check {
     let last = board.layers.saturating_sub(1);
     let mut items = Vec::new();
     let mut thin = 0;
+    let mut thin_vias = 0;
+    // (the nets a [[current]] names that there was nothing to measure on: said, not left out)
+    let mut unmeasured: Vec<String> = Vec::new();
     for c in &intent.current {
         for (i, net) in board.nets.iter().enumerate() {
             if !crate::setup::named(board, i, &c.nets) {
                 continue;
             }
+            let before = items.len();
             // the narrowest track on each layer, routed or there before
             let segs: Vec<(usize, P, P, f64)> = out.tracks.iter().filter(|t| t.net == net.name).map(|t| (t.layer, t.a, t.b, t.w))
                 .chain(board.tracks.iter().filter(|t| t.net == Some(i)).map(|t| (t.layer, t.a, t.b, t.w)))
@@ -300,12 +470,46 @@ fn current(board: &Board, out: &Output, intent: &Constraints) -> Check {
                 }
                 items.push(json!({ "net": net.name, "layer": layer, "amps": c.amps, "narrowest_mm": round(w), "needs_mm": round(need), "ok": ok }));
             }
+            // its vias: a barrel carries what a track as wide as its circumference does, of the
+            // plating's thickness; vias within NEAR of each other share the current
+            let mut vias: Vec<(P, f64)> = out.vias.iter().filter(|v| v.net == net.name).map(|v| (v.p, v.drill)).chain(board.vias.iter().filter(|v| v.net == Some(i)).map(|v| (v.p, v.drill))).collect();
+            let need = width_for(c.amps, intent.review.temp_rise, intent.review.copper_oz, true);
+            while let Some(first) = vias.pop() {
+                let mut group = vec![first];
+                let mut k = 0;
+                while k < group.len() {
+                    let at = group[k].0;
+                    let (near, far): (Vec<_>, Vec<_>) = vias.iter().partition(|v| dist(v.0, at) <= VIAS_SHARE);
+                    group.extend(near);
+                    vias = far;
+                    k += 1;
+                }
+                let as_track: f64 = group.iter().map(|v| barrel_as_track(v.1, intent.review.copper_oz)).sum();
+                let ok = as_track + 1e-6 >= need;
+                if !ok {
+                    thin_vias += 1;
+                }
+                items.push(json!({ "net": net.name, "vias": group.len(), "at": [round(group[0].0[0]), round(group[0].0[1])], "amps": c.amps, "carries_as_mm": round(as_track), "needs_mm": round(need), "ok": ok }));
+            }
+            if items.len() == before {
+                items.push(json!({ "net": net.name, "amps": c.amps, "measured": false, "why": "no track of its own beyond its pads' entries: its pads touch, or a pour joins them" }));
+                unmeasured.push(net.name.clone());
+            }
         }
     }
+    let bare = if unmeasured.is_empty() { String::new() } else { format!("; nothing to measure on {} (no track beyond the pads' entries: pads that touch, or a pour joins them)", unmeasured.join(", ")) };
+    if thin == 0 && thin_vias > 0 {
+        return Check::new(
+            "current",
+            "warn",
+            format!("{thin_vias} place{} where a net's current passes through too little via (the barrel as a track of {} um plating; more vias side by side, or a larger drill: the router drills up to {MOST_DRILL} mm and does not add vias)", if thin_vias == 1 { "" } else { "s" }, VIA_PLATING * 1000.0),
+            items,
+        );
+    }
     if thin == 0 {
-        Check::new("current", "pass", "every track wide enough for its net's current (pad entries up to 1.5 mm aside)".into(), items)
+        Check::new("current", "pass", format!("every track wide enough for its net's current (pad entries up to 1.5 mm aside){bare}"), items)
     } else {
-        Check::new("current", "fail", format!("{thin} net/layer{} with a track too narrow for its current (IPC-2221, {} deg C rise, {} oz)", if thin == 1 { "" } else { "s" }, intent.review.temp_rise, intent.review.copper_oz), items)
+        Check::new("current", "fail", format!("{thin} net/layer{} with a track too narrow for its current (IPC-2221, {} deg C rise, {} oz){bare}", if thin == 1 { "" } else { "s" }, intent.review.temp_rise, intent.review.copper_oz), items)
     }
 }
 
@@ -324,12 +528,17 @@ fn planes(board: &Board, out: &Output) -> Check {
         items.push(json!({ "pour": pour, "layer": z.layer, "signal_track_mm": round(cut), "in_pieces": out.split_pours.contains(pour) }));
     }
     if items.is_empty() {
-        return Check::new("planes", "pass", "no pours".into(), items);
+        return Check::new("planes", "skip", "nothing to measure: the board has no pour".into(), items);
     }
     if !out.split_pours.is_empty() {
         Check::new("planes", "fail", format!("pour{} in pieces: {}", if out.split_pours.len() == 1 { "" } else { "s" }, out.split_pours.join(", ")), items)
     } else if out.unstitched_islands > 0 {
-        Check::new("planes", "warn", format!("{} fill island{} no via reaches", out.unstitched_islands, if out.unstitched_islands == 1 { "" } else { "s" }), items)
+        // where each is, so it can be looked at (a count alone could not be judged or mended)
+        let layer = |l: usize| if l == 0 { "F.Cu".to_string() } else if l + 1 == board.layers { "B.Cu".to_string() } else { format!("In{l}.Cu") };
+        let said: Vec<String> = out.islands.iter().take(4).map(|i| format!("{} on {}, {:.1} mm2 around ({:.1}, {:.1}): {}", i.net, layer(i.layer), i.mm2, i.at[0], i.at[1], i.why)).collect();
+        items.extend(out.islands.iter().map(|i| json!({ "island_of": i.net, "layer": layer(i.layer), "at": [round(i.at[0]), round(i.at[1])], "mm2": round(i.mm2), "why": i.why })));
+        let more = if out.islands.len() > said.len() { format!(", and {} more", out.islands.len() - said.len()) } else { String::new() };
+        Check::new("planes", "warn", format!("{} fill island{} no via reaches{}{}{more}", out.unstitched_islands, if out.unstitched_islands == 1 { "" } else { "s" }, if said.is_empty() { "" } else { ": " }, said.join("; ")), items)
     } else {
         Check::new("planes", "pass", "every pour whole".into(), items)
     }
@@ -342,6 +551,11 @@ fn exposed_pads(board: &Board, out: &Output) -> Check {
     let mut bare = 0;
     for (k, _) in crate::setup::exposed_pads(board) {
         let pad = &board.pads[k];
+        // (a battery holder's middle contact is a large pad among its lugs and carries no heat:
+        // a coin cell's holder was warned of for a via it has no use for; 2026-12-09)
+        if pad.reference.starts_with("BT") {
+            continue;
+        }
         if items.iter().any(|i| i["pad"] == name(pad)) {
             continue; // a pad drawn in pieces (one number) is one pad
         }
@@ -355,17 +569,61 @@ fn exposed_pads(board: &Board, out: &Output) -> Check {
         }
         items.push(json!({ "pad": name(pad), "net": net, "vias": n }));
     }
+    if items.is_empty() {
+        // (nothing found is nothing measured, not a pass: said as what was looked for)
+        return Check::new("exposed_pads", "skip", "nothing to measure: no part has a large pad set among its other pads whose net is poured on another layer (that is what is taken for an exposed pad; a tab at a part's edge, or a pad whose net has no pour under it, is not)".into(), items);
+    }
     if bare == 0 {
-        Check::new("exposed_pads", "pass", if items.is_empty() { "no exposed pads".into() } else { "every exposed pad has vias in it".into() }, items)
+        Check::new("exposed_pads", "pass", "every exposed pad has vias in it".into(), items)
     } else {
         Check::new("exposed_pads", "warn", format!("{bare} exposed pad{} with no via in it: heat and ground leave through its edge only", if bare == 1 { "" } else { "s" }), items)
     }
 }
 
-fn pairs(out: &Output) -> Check {
+/// The nets that read as a pair and are not named as KiCad names one (X+ and X-, or X_P and
+/// X_N): "A and B" each. They are routed and judged each alone (USB_DP and USB_DM, "no
+/// differential pairs: pass"; 2026-12-08; USB_DP_C and USB_DM_C, where the letters are not at
+/// the end; 2026-12-09). Said by the review, and before any routing by the placement's notes.
+pub fn pairs_not_named(board: &Board) -> Vec<String> {
+    let name = |i: usize| board.nets[i].name.as_str();
+    let mut alike: Vec<String> = Vec::new();
+    for (i, n) in board.nets.iter().enumerate() {
+        let mut others: Vec<String> = Vec::new();
+        for (a, b) in [("DP", "DM"), ("_DP", "_DN"), ("P", "N"), ("p", "n"), ("_POS", "_NEG")] {
+            if let Some(stem) = n.name.strip_suffix(a).filter(|s| !s.is_empty()) {
+                others.push(format!("{stem}{b}"));
+            }
+        }
+        for (a, b) in [("DP", "DM"), ("DP", "DN"), ("D+", "D-"), ("_P_", "_N_")] {
+            for (at, _) in n.name.match_indices(a).filter(|(at, _)| *at > 0) {
+                others.push(format!("{}{b}{}", &n.name[..at], &n.name[at + a.len()..]));
+            }
+        }
+        for other in others {
+            if let Some(j) = (0..board.nets.len()).find(|&j| j != i && name(j) == other) {
+                let said = format!("{} and {}", n.name, name(j));
+                if !alike.contains(&said) && !board.pairs.iter().any(|p| (p[0] == i && p[1] == j) || (p[0] == j && p[1] == i)) {
+                    alike.push(said);
+                }
+            }
+        }
+    }
+    alike
+}
+
+fn pairs(board: &Board, out: &Output) -> Check {
+    let alike = pairs_not_named(board);
+    let also = if alike.is_empty() { String::new() } else { format!("; {} read as {} and are not named as one, so each net was routed and judged alone", alike.join(", "), if alike.len() == 1 { "a pair" } else { "pairs" }) };
+    if out.pairs.is_empty() {
+        // (nothing found is nothing measured, and the names that make a pair are said)
+        return Check::new("pairs", "skip", format!("nothing to measure: no two nets are named as a pair (X+ and X-, or X_P and X_N, as KiCad names them){also}"), Vec::new());
+    }
     let mut items = Vec::new();
     let mut loose = 0;
     let mut skewed = 0;
+    // (what makes them pairs: their names, and a skew rule of the board's where it has one. A
+    // comparator's OSC_P and OSC_N were "side by side for most of their length: pass"; 2026-12-09)
+    let mut by_name: Vec<String> = Vec::new();
     for p in &out.pairs {
         let over = p.skew_max.map(|m| p.skew_mm > m + 1e-6).unwrap_or(false);
         if p.side_by_side < 0.5 {
@@ -374,14 +632,18 @@ fn pairs(out: &Output) -> Check {
         if over {
             skewed += 1;
         }
-        items.push(json!({ "pair": [p.nets[0], p.nets[1]], "side_by_side": round(p.side_by_side), "skew_mm": round(p.skew_mm), "skew_max": p.skew_max }));
+        if p.skew_max.is_none() {
+            by_name.push(format!("{} and {}", p.nets[0], p.nets[1]));
+        }
+        items.push(json!({ "pair": [p.nets[0], p.nets[1]], "side_by_side": round(p.side_by_side), "skew_mm": round(p.skew_mm), "skew_max": p.skew_max, "taken_as_a_pair_by": if p.skew_max.is_some() { "its nets' names and a skew rule of the board's" } else { "its nets' names alone" } }));
     }
+    let named = if by_name.is_empty() { String::new() } else { format!(" ({} taken as {} by the nets' names alone, X+ and X- or X_P and X_N: two nets so named that are no differential pair were routed side by side all the same, and this check says nothing of them)", by_name.join(", "), if by_name.len() == 1 { "a pair" } else { "pairs" }) };
     if skewed > 0 {
-        Check::new("pairs", "fail", format!("{skewed} pair{} longer than its skew rule allows", if skewed == 1 { "" } else { "s" }), items)
+        Check::new("pairs", "fail", format!("{skewed} pair{} longer than its skew rule allows{named}{also}", if skewed == 1 { "" } else { "s" }), items)
     } else if loose > 0 {
-        Check::new("pairs", "warn", format!("{loose} pair{} side by side for less than half its length", if loose == 1 { "" } else { "s" }), items)
+        Check::new("pairs", "warn", format!("{loose} pair{} side by side for less than half its length{named}{also}", if loose == 1 { "" } else { "s" }), items)
     } else {
-        Check::new("pairs", "pass", if items.is_empty() { "no differential pairs".into() } else { "pairs side by side for most of their length".into() }, items)
+        Check::new("pairs", "pass", format!("pairs side by side for most of their length{named}{also}"), items)
     }
 }
 

@@ -6,8 +6,8 @@
 
 use crate::geom::{self, Shape, P};
 use crate::job::{Job, NetRoute};
-use crate::model::{Gap, Move};
-use crate::raster::{Kind, State};
+use crate::model::{Board, Gap, Move, Pad};
+use crate::raster::{Grid, Kind, State};
 use crate::search::DIRS;
 use std::collections::HashMap;
 
@@ -16,9 +16,63 @@ const PER_NET: usize = 8;
 /// How far from a blocked cell a part's pad, a keep-out or the edge counts as
 /// hemming the piece in, beyond the track's half width (mm).
 const NEAR: f64 = 0.5;
+/// A piece that can reach more cells than this on the empty board is not shut in.
+const POCKET: usize = 6000;
+
+/// A pad as the reasons name it: "U1.3", or where it is if it has no reference.
+fn label(pad: &Pad) -> String {
+    match pad.at {
+        Some(at) if pad.reference.is_empty() => format!("pad at ({:.2}, {:.2})", at[0], at[1]),
+        _ => format!("{}.{}", pad.reference, pad.num),
+    }
+}
+
+/// The pads with a net whose centre lies outside the board's outline (their
+/// places in `board.pads`): no track may go there, so none of them can be
+/// connected, whatever is moved round them.
+pub fn pads_off_board(board: &Board) -> Vec<usize> {
+    (0..board.pads.len()).filter(|&k| board.pads[k].net.is_some() && board.pads[k].at.is_some_and(|at| geom::inside_distance(at, &board.outline) < 0.0)).collect()
+}
+
+/// The pads the grid does not see at all: none of their copper is within the
+/// outline's box, which is all the grid covers. Each is a piece of its net no
+/// track can reach, and the pieces counted on the grid do not include it: the
+/// connections missing for them (a net with nothing else on the board is short
+/// one fewer than its pads out there), the nets, and a reason for each pad.
+/// `skipped`: the nets left out of the routing by name.
+pub fn off_the_grid(board: &Board, grid: &Grid, skipped: &[String]) -> (usize, Vec<usize>, Vec<Gap>) {
+    let (x0, y0, x1, y1) = (grid.x0 - grid.g, grid.y0 - grid.g, grid.x0 + grid.w as f64 * grid.g, grid.y0 + grid.h as f64 * grid.g);
+    let unseen = |pad: &Pad| pad.polys.values().all(|poly| {
+        let bb = Shape::Poly(poly.clone()).bbox();
+        bb[2] < x0 || bb[0] > x1 || bb[3] < y0 || bb[1] > y1
+    });
+    let (mut missing, mut nets, mut gaps) = (0, Vec::new(), Vec::new());
+    for (i, net) in board.nets.iter().enumerate() {
+        if skipped.contains(&net.name) {
+            continue;
+        }
+        let mine = || board.pads.iter().filter(|p| p.net == Some(i));
+        let out: Vec<&Pad> = mine().filter(|p| unseen(p)).collect();
+        if out.is_empty() {
+            continue;
+        }
+        let seen = net.pour || mine().count() > out.len() || board.tracks.iter().any(|t| t.net == Some(i)) || board.vias.iter().any(|v| v.net == Some(i));
+        let short = out.len() - if seen { 0 } else { 1 };
+        if short == 0 {
+            continue;
+        }
+        missing += short;
+        nets.push(i);
+        for pad in &out[out.len() - short..] {
+            let name = label(pad);
+            let why = format!("{}: {name} lies outside the board's outline, where no track may go, so it cannot be joined to the rest of its net: move it onto the board, or correct the outline (the Edge.Cuts drawing)", net.name);
+            gaps.push(Gap { net: net.name.clone(), from: vec![name], to: Vec::new(), cause: "placement".into(), at: pad.at.unwrap_or([0.0, 0.0]), layer: 0, through: Vec::new(), hemmed_by: vec!["board edge".into()], moves: Vec::new(), why });
+        }
+    }
+    (missing, nets, gaps)
+}
 
 impl Job<'_> {
-    /// Each missing connection of the failed nets on the finished board `st`.
     /// Each missing connection of the failed nets on the finished board `st`,
     /// then each piece of pour copper the fill does not join to its pour.
     pub fn why(&mut self, st: &State, failed: &[usize], routes: &mut [NetRoute], pour_raster: &HashMap<usize, (usize, Vec<usize>)>) -> Vec<Gap> {
@@ -118,7 +172,7 @@ impl Job<'_> {
         gaps
     }
 
-    fn why_net(&mut self, st: &State, i: usize, routes: &mut [NetRoute]) -> Vec<Gap> {
+    pub(crate) fn why_net(&mut self, st: &State, i: usize, routes: &mut [NetRoute]) -> Vec<Gap> {
         let net = i as u16 + 1;
         let name = self.board.nets[i].name.clone();
         let n = self.router.grid.n;
@@ -172,8 +226,30 @@ impl Job<'_> {
             let to = self.pads_on(i, &[&pieces[target]]);
             let gap = match found {
                 None => {
-                    let (at, layer, hemmed) = self.hemmed(i, &src);
-                    let (moves, own_pitch) = self.moves(i, &src, layer, &hemmed);
+                    // which of the two is shut in: the piece it was tried from, or the one it should reach
+                    let mine = self.hemmed(i, &src);
+                    let theirs = if mine.3 { None } else { Some(self.hemmed(i, &pieces[target])).filter(|t| t.3) };
+                    let (from, to, stuck) = if theirs.is_some() { (to, from, pieces[target].clone()) } else { (from, to, src.clone()) };
+                    let (at, layer, hemmed, _) = theirs.unwrap_or(mine);
+                    // a pad outside the outline: nothing hems it in, it is off the board
+                    let off: Vec<String> = pads_off_board(self.board).into_iter().map(|k| &self.board.pads[k]).filter(|p| p.net == Some(i)).map(label).collect();
+                    let off_of = |list: &[String]| list.iter().filter(|l| off.contains(l)).cloned().collect::<Vec<_>>();
+                    let (from, to) = if off_of(&from).is_empty() && !off_of(&to).is_empty() { (to, from) } else { (from, to) };
+                    let out_there = off_of(&from);
+                    if !out_there.is_empty() {
+                        let why = format!(
+                            "{name}: {} {} outside the board's outline, where no track may go, so {} cannot be joined to {}: move {} onto the board, or correct the outline (the Edge.Cuts drawing)",
+                            pads(&out_there),
+                            if out_there.len() == 1 { "lies" } else { "lie" },
+                            if out_there.len() == 1 { "it" } else { "they" },
+                            pads(&to),
+                            if out_there.len() == 1 { "it" } else { "them" }
+                        );
+                        let at = self.board.pads.iter().find(|p| p.net == Some(i) && label(p) == out_there[0]).and_then(|p| p.at).unwrap_or(at);
+                        gaps.push(Gap { net: name.clone(), from, to, cause: "placement".into(), at, layer, through: Vec::new(), hemmed_by: vec!["board edge".into()], moves: Vec::new(), why });
+                        continue;
+                    }
+                    let (moves, own_pitch) = self.moves(i, &stuck, layer, &hemmed);
                     let advice = if let Some(p) = own_pitch.filter(|_| moves.is_empty()) {
                         p
                     } else if moves.is_empty() {
@@ -289,7 +365,7 @@ impl Job<'_> {
             if mine {
                 let round = |v: f64| (v * 100.0).round() / 100.0;
                 own_pitch = Some(format!(
-                    "its own part's pad {part}.{num} is {:.2} mm away, and a {:.2} mm track at {:.2} mm clearance needs more beside it: no move helps; a narrower class or clearance for this net does",
+                    "its own part's pad {part}.{num} is {:.2} mm away, and a {:.2} mm track at {:.2} mm clearance needs more beside it: no move of another part helps; a narrower class or clearance for this net does, or, where the pad's other side is the board's edge, the part turned so the pad faces the board ([[rotations]])",
                     round(gap),
                     narrowest,
                     class.clearance
@@ -319,7 +395,7 @@ impl Job<'_> {
                 let c = g.center(node as usize % n);
                 (c[0] - at[0]).abs() <= g.g && (c[1] - at[1]).abs() <= g.g
             }));
-            let label = if pad.reference.is_empty() { format!("pad at ({:.2}, {:.2})", at[0], at[1]) } else { format!("{}.{}", pad.reference, pad.num) };
+            let label = label(pad);
             if on && !out.contains(&label) {
                 out.push(label);
             }
@@ -330,18 +406,25 @@ impl Job<'_> {
     /// What hems a piece in: the parts, keep-outs and edge beside the cells
     /// around it that no track of its net may use. Also a place and layer to
     /// point at: its first such cell.
-    fn hemmed(&self, i: usize, src: &[u32]) -> (P, usize, Vec<String>) {
+    fn hemmed(&self, i: usize, src: &[u32]) -> (P, usize, Vec<String>, bool) {
         let net = i as u16 + 1;
         let g = &self.router.grid;
         let (n, w, h) = (g.n, g.w as i32, g.h as i32);
         let narrowest = self.profiles[i].last().unwrap_or(&self.profiles[i][0]);
         let raster = &self.fixed.track[narrowest.track_raster];
         let hw = raster.hw;
-        let mine: std::collections::HashSet<u32> = src.iter().copied().collect();
+        // the pocket the piece can reach on the empty board, a layer at a time: every cell a track
+        // of the net's narrowest width may stand on, out from the piece's own. Shut in: the pocket
+        // ends before POCKET cells; open: the piece has the run of the board, and nothing hems it
+        let mut seen: std::collections::HashSet<u32> = src.iter().copied().collect();
+        let mut queue: std::collections::VecDeque<u32> = src.iter().copied().collect();
         let mut out: Vec<String> = Vec::new();
         let mut first: Option<(P, usize)> = None;
         let mut looked = 0;
-        for &node in src {
+        while let Some(node) = queue.pop_front() {
+            if seen.len() > POCKET {
+                break;
+            }
             let (l, c) = (node as usize / n, node as usize % n);
             let (x, y) = ((c % g.w) as i32, (c / g.w) as i32);
             for (dx, dy) in DIRS {
@@ -350,16 +433,19 @@ impl Job<'_> {
                     continue;
                 }
                 let nc = (ny * w + nx) as usize;
-                if mine.contains(&((l * n + nc) as u32)) {
+                let next = (l * n + nc) as u32;
+                if seen.contains(&next) {
                     continue;
                 }
                 let v = raster.cells[l][nc];
                 if v == 0 || v == net {
+                    seen.insert(next);
+                    queue.push_back(next);
                     continue;
                 }
                 looked += 1;
                 if looked > 2000 {
-                    break;
+                    continue;
                 }
                 let p = g.center(nc);
                 first.get_or_insert((p, l));
@@ -381,8 +467,9 @@ impl Job<'_> {
                 }
             }
         }
+        let shut_in = seen.len() <= POCKET;
         let (at, layer) = first.unwrap_or_else(|| (g.center(src[0] as usize % n), src[0] as usize / n));
-        (at, layer, out)
+        (at, layer, out, shut_in)
     }
 }
 

@@ -13,6 +13,9 @@ use std::time::Instant;
 /// What the command line asked for.
 pub struct Options {
     pub grid: f64,
+    /// The most work the run may do before it is stopped (`Router::allow`): shared by the
+    /// settings tried side by side (`tries.rs`), who lower it as they complete the board.
+    pub allow: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     pub par: Params,
     pub back_cost: f64,
     pub plane_cost: f64,
@@ -20,6 +23,10 @@ pub struct Options {
     pub max_rounds: usize,
     /// Passes of the clean-up after negotiation; 0 = none.
     pub tidy_passes: usize,
+    /// Route the region round a connection still missing again (`repair.rs`). Off for one
+    /// run by itself (the placer's search routes thousands, most of them meant to fail);
+    /// several tries at once turn it on for the ones that need it (`tries.rs`).
+    pub repair: bool,
     /// Radius to round corners to, mm; 0 = leave them as corners.
     pub round: f64,
     /// Net classes or net names (wildcards allowed) to route first and
@@ -42,12 +49,51 @@ pub struct Options {
     /// that pour's net (`exposed_pads`).
     pub keep_under_pads: bool,
     /// Let a via stand in a surface pad of its own net. Off by default (an
-    /// open via in a small solder pad draws the solder away); an exposed pad
-    /// takes its thermal vias either way.
+    /// open via in a small solder pad draws the solder away); a thermal pad
+    /// (`thermal_pads`) takes its vias either way.
     pub via_in_pad: bool,
     /// Join every pour pad to its pour on the bare board, before any signal
     /// is routed (what a designer fans out first).
     pub fanout_first: bool,
+    /// Where a net's via does not fit, take a smaller one that does, never under what may
+    /// be made (`smaller_vias`). Off by default.
+    pub via_shrink: bool,
+    /// The least ring round a via's hole, named by hand (mm): counts where it is more than
+    /// the board's own.
+    pub via_ring: f64,
+}
+
+/// A via shrunk to fit goes down from its class's size in steps of this, mm.
+pub const SHRINK_STEP: f64 = 0.1;
+
+/// The sizes a via of diameter `d` on a hole of `drill` may shrink to where it does not fit,
+/// largest first: down in steps of `SHRINK_STEP`, the last one the smallest that may be made.
+/// The hole stays as it is; only the copper round it shrinks. The smallest is the larger of
+/// `min_via` (the board's least via, or a rule's) and the hole with `ring` round it (the least
+/// ring the board's setup, a rule or the command line names; a maker named with `--fab` has
+/// raised the board's to its own before the board is read).
+///
+/// No ring named (0): none. A board that names no ring allows a via with no copper round its
+/// hole (PCBWorld's 0638: least via 0.3 mm on a 0.3 mm hole), and that is nobody's intent.
+pub fn smaller_vias(d: f64, drill: f64, min_via: f64, ring: f64) -> Vec<f64> {
+    if ring <= 0.0 {
+        return Vec::new();
+    }
+    let least = ((min_via.max(drill + 2.0 * ring)) * 1000.0 - 1e-6).ceil() / 1000.0;
+    let mut out = Vec::new();
+    let mut k = 1;
+    loop {
+        let size = ((d - k as f64 * SHRINK_STEP) * 1000.0).round() / 1000.0;
+        if size <= least + 1e-9 {
+            break;
+        }
+        out.push(size);
+        k += 1;
+    }
+    if least < d - 1e-9 {
+        out.push(least);
+    }
+    out
 }
 
 pub fn arg(args: &[String], name: &str, default: f64) -> f64 {
@@ -74,9 +120,11 @@ pub fn options(args: &[String], board: &Board) -> Options {
     Options {
         // 0 = chosen from the board (see `pick_grid`)
         grid: arg(args, "--grid", 0.0),
+        allow: None,
         par: Params {
             margin: arg(args, "--margin", 0.01),
             via_cost: arg(args, "--via-cost", 4.0),
+            shrink_cost: arg(args, "--shrink-cost", 2.0),
             turn_cost: arg(args, "--turn-cost", 0.4),
             pres0: arg(args, "--pres", 1.0),
             pres_growth: arg(args, "--pres-growth", 1.5),
@@ -100,6 +148,7 @@ pub fn options(args: &[String], board: &Board) -> Options {
         max_iters: arg(args, "--iters", 60.0) as usize,
         max_rounds: arg(args, "--rounds", 8.0) as usize,
         tidy_passes: arg(args, "--tidy", 3.0) as usize,
+        repair: arg(args, "--repair", 0.0) != 0.0,
         round: arg(args, "--round", 0.0),
         // --power-first 1: the wider classes (power, by the usual naming of
         // widths) first, when no --priority names nets
@@ -125,6 +174,8 @@ pub fn options(args: &[String], board: &Board) -> Options {
             .and_then(|i| args.get(i + 1))
             .map(|v| v.split(',').filter_map(|s| s.split_once('-')).filter_map(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?))).collect())
             .unwrap_or_default(),
+        via_shrink: arg(args, "--via-shrink", 0.0) != 0.0,
+        via_ring: arg(args, "--via-ring", 0.0),
         pour_extra: arg(args, "--pour-extra", 0.05),
         // the narrowest a track may neck to: the board's own minimum (what its
         // designer allows; tinytapeout's RP2040 needs its 0.16 mm between
@@ -139,37 +190,70 @@ pub fn options(args: &[String], board: &Board) -> Options {
     }
 }
 
-/// A part's exposed pads: surface pads of a pour net with the part's other
-/// pads on all four sides (a QFN's or DFN's thermal pad, a regulator's tab
-/// set in among its pins), whose net is poured on another copper layer.
-/// Returns (pad index, the pour layers under it).
-pub fn exposed_pads(board: &Board) -> Vec<(usize, Vec<usize>)> {
+/// A part's thermal pads: a surface pad with a net, the part's other pads round it, and more
+/// than twice the area of any of them (a QFN's or DFN's middle pad, a regulator's tab set in
+/// among its pins). Round it: on all four sides; or on two opposite sides, beside its middle
+/// half (the pad under an SOIC, ESOP or TSSOP with one, a module's ground pad between its two
+/// rows: those were not seen, and the review said "no exposed pads" of a charger whose pad is its
+/// heat's way out, 2026-12-08). A via of its net may stand in one (heat and ground go down
+/// through it), poured under or not. The size is what tells it from a ball in the middle of a
+/// grid of balls, which is ringed just the same and must not be drilled. Pads of one number are
+/// one pad drawn in pieces: measured together, and not against each other.
+pub fn thermal_pads(board: &Board) -> Vec<usize> {
+    let span = |poly: &[P]| {
+        let (x0, x1) = poly.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+        let (y0, y1) = poly.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p[1]), b.max(p[1])));
+        (x0, y0, x1, y1)
+    };
+    let surface = |pad: &crate::model::Pad| pad.net.is_some() && pad.at.is_some() && pad.drill.is_none() && !pad.reference.is_empty() && pad.polys.len() == 1;
     let mut out = Vec::new();
     for (k, pad) in board.pads.iter().enumerate() {
-        let (Some(i), Some(at), None) = (pad.net, pad.at, pad.drill) else { continue };
-        if pad.reference.is_empty() || pad.polys.len() != 1 {
+        if !surface(pad) {
             continue;
         }
-        let Some(own) = pad.polys.keys().next().and_then(|l| l.parse::<usize>().ok()) else { continue };
+        let at = pad.at.expect("a surface pad's place");
+        // the pad's pieces: the surface pads of its part with its number, on its layer and net
+        let pieces: Vec<&crate::model::Pad> = board.pads.iter().filter(|q| q.reference == pad.reference && q.num == pad.num && surface(q) && q.net == pad.net && q.polys.keys().next() == pad.polys.keys().next()).collect();
+        let spans: Vec<(f64, f64, f64, f64)> = pieces.iter().map(|q| span(q.polys.values().next().unwrap())).collect();
+        let (x0, y0, x1, y1) = spans.iter().fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)));
+        let area: f64 = spans.iter().map(|b| (b.2 - b.0) * (b.3 - b.1)).sum();
+        let rest: Vec<&crate::model::Pad> = board.pads.iter().filter(|q| q.reference == pad.reference && q.num != pad.num).collect();
+        let others: Vec<P> = rest.iter().filter_map(|q| q.at).collect();
+        // the part's other pads on all four sides, each beside the pad's span
+        let left = others.iter().any(|q| q[0] < x0 && q[1] > y0 && q[1] < y1);
+        let right = others.iter().any(|q| q[0] > x1 && q[1] > y0 && q[1] < y1);
+        let above = others.iter().any(|q| q[1] < y0 && q[0] > x0 && q[0] < x1);
+        let below = others.iter().any(|q| q[1] > y1 && q[0] > x0 && q[0] < x1);
+        // or on two opposite sides, beside its middle half
+        let (qx, qy) = ((x1 - x0) / 4.0, (y1 - y0) / 4.0);
+        let rows = others.iter().any(|q| q[0] < x0 && q[1] > y0 + qy && q[1] < y1 - qy) && others.iter().any(|q| q[0] > x1 && q[1] > y0 + qy && q[1] < y1 - qy);
+        let columns = others.iter().any(|q| q[1] < y0 && q[0] > x0 + qx && q[0] < x1 - qx) && others.iter().any(|q| q[1] > y1 && q[0] > x0 + qx && q[0] < x1 - qx);
+        let largest = rest.iter().flat_map(|q| q.polys.values()).all(|poly| {
+            let (a0, b0, a1, b1) = span(poly);
+            area > 2.0 * (a1 - a0) * (b1 - b0)
+        });
+        let own = span(pad.polys.values().next().unwrap());
+        if ((left && right && above && below) || rows || columns) && largest && (at[0] - (own.0 + own.2) / 2.0).abs() < (own.2 - own.0) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// A part's exposed pads: its thermal pads (`thermal_pads`) whose net is poured on another
+/// copper layer. Returns (pad index, the pour layers under it).
+pub fn exposed_pads(board: &Board) -> Vec<(usize, Vec<usize>)> {
+    let mut out = Vec::new();
+    for k in thermal_pads(board) {
+        let pad = &board.pads[k];
+        let (Some(i), Some(own)) = (pad.net, pad.polys.keys().next().and_then(|l| l.parse::<usize>().ok())) else { continue };
         let under: Vec<usize> = board.zones.iter().filter(|z| z.net == i && z.layer != own).map(|z| z.layer).fold(Vec::new(), |mut v, l| {
             if !v.contains(&l) {
                 v.push(l);
             }
             v
         });
-        if under.is_empty() {
-            continue;
-        }
-        let poly = pad.polys.values().next().unwrap();
-        let (x0, x1) = poly.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p[0]), b.max(p[0])));
-        let (y0, y1) = poly.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p[1]), b.max(p[1])));
-        // the part's other pads on all four sides, each beside the pad's span
-        let others: Vec<P> = board.pads.iter().enumerate().filter(|(j, q)| *j != k && q.reference == pad.reference).filter_map(|(_, q)| q.at).collect();
-        let left = others.iter().any(|q| q[0] < x0 && q[1] > y0 && q[1] < y1);
-        let right = others.iter().any(|q| q[0] > x1 && q[1] > y0 && q[1] < y1);
-        let above = others.iter().any(|q| q[1] < y0 && q[0] > x0 && q[0] < x1);
-        let below = others.iter().any(|q| q[1] > y1 && q[0] > x0 && q[0] < x1);
-        if left && right && above && below && (at[0] - (x0 + x1) / 2.0).abs() < (x1 - x0) {
+        if !under.is_empty() {
             out.push((k, under));
         }
     }
@@ -242,7 +326,7 @@ pub fn prepare<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, Vec
 }
 
 fn prepare_inner<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, Vec<usize>, PourRasters) {
-    let Options { grid: g, par, back_cost, plane_cost, pour_extra, min_width, via_spans, priority, ignore, directions, against_cost, longest_first, .. } = opt;
+    let Options { grid: g, par, back_cost, plane_cost, pour_extra, min_width, via_spans, priority, ignore, directions, against_cost, longest_first, via_shrink, via_ring, .. } = opt;
     let layers = board.layers;
     let all_layers: u32 = (1 << layers) - 1;
 
@@ -286,11 +370,17 @@ fn prepare_inner<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, V
                 net_boxes[i].push(shape.bbox());
                 net_box_layers[i].push(1 << l);
             }
-            objs.push(Obj { shape, layers: 1 << l, owner: owner_of(pad.net), rules: rules.clone(), kind: Kind::Copper, joins: if pad.drill.is_some() { all_layers } else { 0 } });
+            objs.push(Obj { shape, layers: 1 << l, owner: owner_of(pad.net), rules: rules.clone(), kind: Kind::Copper, joins: if pad.drill.is_some() && pad.plated { all_layers } else { 0 } });
         }
         if let Some(d) = pad.drill {
             let owner = if pad.polys.is_empty() { 0 } else { owner_of(pad.net) };
-            objs.push(Obj { shape: Shape::Circle([d[0], d[1]], d[2] / 2.0), layers: all_layers, owner, rules: rules.clone(), kind: Kind::Hole, joins: 0 });
+            // a slot is as long and as narrow as it is cut (taken for a round hole as wide as it
+            // is long, an isolation slot swallowed its own chip's pads: PCBWorld's ISO-port, 2026-12-03)
+            let shape = match pad.slot {
+                Some([a, b]) => Shape::Seg(a, b, d[2] / 2.0),
+                None => Shape::Circle([d[0], d[1]], d[2] / 2.0),
+            };
+            objs.push(Obj { shape, layers: all_layers, owner, rules: rules.clone(), kind: Kind::Hole, joins: 0 });
         }
     }
     for t in &board.tracks {
@@ -352,13 +442,13 @@ fn prepare_inner<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, V
     // there cut the plane under the part into an island that the pad's via
     // then lands on (gen0006, 2026-11-29). The pad's own layer is left alone.
     // no via in a surface pad (its copper clear of the pad: joined by a short
-    // track, the usual dogbone), but for an exposed pad's thermal vias. 40 %
+    // track, the usual dogbone), but for a thermal pad's vias. 40 %
     // of routed vias stood in pads on the generated boards, 2026-11-29: KiCad
     // allows it, assembly does not like it.
     if !opt.via_in_pad {
-        let exposed: Vec<usize> = exposed_pads(board).into_iter().map(|(k, _)| k).collect();
+        let thermal = thermal_pads(board);
         for (k, pad) in board.pads.iter().enumerate() {
-            if pad.drill.is_some() || exposed.contains(&k) {
+            if pad.drill.is_some() || thermal.contains(&k) {
                 continue;
             }
             for (l, poly) in &pad.polys {
@@ -398,29 +488,62 @@ fn prepare_inner<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, V
     let span_for: Vec<Vec<usize>> = (0..layers).map(|a| (0..layers).map(|b| spans.iter().position(|&(lo, hi)| lo <= a.min(b) && a.max(b) <= hi).unwrap()).collect()).collect();
     // (radius, drill, class, kind of via)
     let mut via_keys: Vec<(f64, f64, usize, usize)> = Vec::new();
+    // (by via raster: the rasters of the smaller sizes a via of that kind may shrink to, largest first)
+    let mut smaller: Vec<(usize, Vec<usize>)> = Vec::new();
+    // (classes whose vias may not shrink because nothing names a least ring)
+    let mut no_ring: Vec<String> = Vec::new();
     let mut profiles: Vec<Vec<Profile>> = Vec::new();
     for (i, net) in board.nets.iter().enumerate() {
         let c = board.classes[&net.class];
         let cid = class_id[i];
-        let mut widths = vec![c.track];
+        // a net with a current is drawn as wide as the current needs, where that is
+        // more than its class (the intent's [[current]]; drawn at the class width,
+        // the review failed what the router had just called complete, 2026-12-02)
+        let mut widths = vec![c.track.max(net.carry.unwrap_or(0.0))];
         // the narrowest a track may go: near its pads (the way into a fine-pitch
-        // pin), the board's minimum; along its run, half its class width
-        // (`Job::attempts`)
+        // pin), the board's minimum; along its run, half its class width, and
+        // never under what its current needs (`Job::attempts`)
         let floor = min_width.max(c.min_track.unwrap_or(0.0));
-        for nw in [0.25, floor] {
+        for nw in [c.track, 0.25, floor] {
             if nw < *widths.last().unwrap() - 1e-6 && nw >= floor - 1e-6 {
                 widths.push(nw);
             }
         }
+        // its via: the class's, drilled larger where its current needs more barrel (a via
+        // some rule sizes stays as the rule has it)
+        let sized = board.sizes.get(&net.class).map(|s| !s.via_d.is_empty()).unwrap_or(false);
+        let (via_d, via_drill) = if sized { (c.via_d, c.via_drill) } else { crate::review::via_for(net, c.via_d, c.via_drill) };
         let via_rasters: Vec<usize> = (0..spans.len())
             .map(|sp| {
-                let vk = (c.via_d / 2.0, c.via_drill, cid, sp);
+                let vk = (via_d / 2.0, via_drill, cid, sp);
                 via_keys.iter().position(|k| *k == vk).unwrap_or_else(|| {
                     via_keys.push(vk);
                     via_keys.len() - 1
                 })
             })
             .collect();
+        // with --via-shrink: the smaller sizes it may take where that one does not fit (a via
+        // some rule sizes stays as the rule has it)
+        if via_shrink && !sized && !net.pour && !smaller.iter().any(|(r, _)| *r == via_rasters[0]) {
+            let ring = c.min_ring.unwrap_or(0.0).max(via_ring);
+            let sizes = smaller_vias(via_d, via_drill, c.min_via.unwrap_or(0.0), ring);
+            if ring <= 0.0 && !no_ring.contains(&net.class) {
+                no_ring.push(net.class.clone());
+            }
+            for (sp, &r0) in via_rasters.iter().enumerate() {
+                let list: Vec<usize> = sizes
+                    .iter()
+                    .map(|&d| {
+                        let vk = (d / 2.0, via_drill, cid, sp);
+                        via_keys.iter().position(|k| *k == vk).unwrap_or_else(|| {
+                            via_keys.push(vk);
+                            via_keys.len() - 1
+                        })
+                    })
+                    .collect();
+                smaller.push((r0, list));
+            }
+        }
         profiles.push(
             widths
                 .iter()
@@ -522,6 +645,9 @@ fn prepare_inner<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, V
     let margin = par.margin;
     let router = Router {
         grid,
+        work: 0,
+        allow: opt.allow.clone(),
+        stopped: false,
         classes: book.classes.len(),
         rule_layers: board.rule_layers.max(1),
         rule_places: board.rule_places.max(1),
@@ -571,6 +697,13 @@ fn prepare_inner<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, V
         spans: spans.clone(),
         span_for,
         via_gap: via_keys.iter().map(|&(_, drill, class, _)| drill + book.via[class].h2h.iter().cloned().fold(0.0, f64::max) + margin).collect(),
+        smaller: {
+            let mut by_raster = vec![Vec::new(); via_keys.len()];
+            for (r0, list) in &smaller {
+                by_raster[*r0] = list.clone();
+            }
+            by_raster
+        },
         favoured: false,
         via_left: None,
         no_vias: false,
@@ -676,6 +809,7 @@ fn prepare_inner<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, V
     for o in &objs {
         router.apply(&mut base, o);
     }
+    off_where_not_joined(board, &router.grid, &mut base);
     crate::say!(
         "grid {} x {} at {} mm, {} layers, {} obstacles, {} track rasters, {} via rasters, set up in {:.1} s",
         w,
@@ -748,10 +882,32 @@ fn prepare_inner<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, V
     // cell a class-width track may use, at the widest width that is truly
     // clear of the fixed copper
     let mut stubs: Vec<Vec<Stub>> = (0..board.nets.len()).map(|_| Vec::new()).collect();
+    // Is a straight track from `a` to `b`, this wide, on the board and as far from its edge as
+    // the rule there asks, wherever it is not over its own pad's copper `poly`? The cells' own
+    // distances where they leave a cell to spare, else the exact geometry, sampled every
+    // 0.005 mm with 0.0025 mm to spare. A pad off the board has no way in: its entry ran over
+    // the gap between two pieces of a board (found by a test board, 2026-12-04). Over the pad's
+    // own copper the entry adds none, so a pad with a slot drawn on Edge.Cuts through its
+    // middle is entered as before (a barrel jack's pins on PCBWorld's RGBMatrixPanel board).
+    let stub_on_board = |l: usize, class: usize, here: usize, a: [f64; 2], b: [f64; 2], width: f64, poly: &[[f64; 2]]| -> bool {
+        let need = router.rule(&book.edge_track, class, l, here) + width / 2.0;
+        let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+        let at = |q: usize, steps: usize| [a[0] + (b[0] - a[0]) * q as f64 / steps as f64, a[1] + (b[1] - a[1]) * q as f64 / steps as f64];
+        let coarse = (len / g).ceil().max(1.0) as usize;
+        if (0..=coarse).all(|q| edge[router.grid.cell_at(at(q, coarse))] as f64 >= need + 2.0 * g) {
+            return true;
+        }
+        let fine = (len / 0.005).ceil().max(1.0) as usize;
+        (0..=fine).all(|q| geom::in_poly(at(q, fine), poly) || geom::inside_distance(at(q, fine), &board.outline) >= need + 0.0025)
+    };
     for pad in &board.pads {
         let (Some(i), Some(at)) = (pad.net, pad.at) else { continue };
         for (k, poly) in &pad.polys {
             let l: usize = k.parse().expect("layer index");
+            // (no way in on a layer where a track would not be joined to the pad)
+            if !pad.joins_on(l) {
+                continue;
+            }
             let bb = Shape::Poly(poly.clone()).bbox();
             let (pw, ph) = (bb[2] - bb[0], bb[3] - bb[1]);
             let along_x = [(1.0, 0.0), (-1.0, 0.0)];
@@ -776,7 +932,7 @@ fn prepare_inner<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, V
                     let slot = l.min(router.rule_layers - 1) * router.rule_places + here as usize;
                     let sizes = board.sizes.get(&board.nets[i].class);
                     let class_track = book.classes[class_id[i]].track;
-                    let width = profiles[i].iter().map(|p| sized_width(sizes, class_track, p.width, slot)).find(|&w| stub_is_clear(&router, &objs, l, i as u16 + 1, at, to, w, class_id[i], here as usize));
+                    let width = profiles[i].iter().map(|p| sized_width(sizes, class_track, p.width, slot)).find(|&w| stub_on_board(l, class_id[i], here as usize, at, to, w, poly) && stub_is_clear(&router, &objs, l, i as u16 + 1, at, to, w, class_id[i], here as usize));
                     if let Some(width) = width {
                         let steps = (len / 0.01).ceil().max(1.0) as usize;
                         let inside = (0..=steps).filter(|&q| geom::in_poly([at[0] + (to[0] - at[0]) * q as f64 / steps as f64, at[1] + (to[1] - at[1]) * q as f64 / steps as f64], poly)).count();
@@ -825,7 +981,16 @@ fn prepare_inner<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, V
             gb(fill)
         );
     }
-    let mut job = Job { board, router, base_undo: Vec::new(), profiles, net_boxes, net_box_layers, fixed: base, order: Vec::new(), favoured: Vec::new(), stubs, mate, pair_raster, book, class_id, no_fill, dropped: Vec::new(), objs, thermals, iterations: 0 };
+    // --via-shrink on a board that names no least ring: said, not guessed at
+    let mut notes: Vec<String> = Vec::new();
+    if !no_ring.is_empty() {
+        no_ring.sort();
+        notes.push(format!(
+            "vias keep their class's size ({}): nothing names the least ring round a via's hole. Name a maker (--fab) or a ring (--via-ring, mm; or the minimum annular width in KiCad's board setup) and a via may shrink to fit where the class's does not",
+            no_ring.join(", ")
+        ));
+    }
+    let mut job = Job { board, router, base_undo: Vec::new(), profiles, net_boxes, net_box_layers, fixed: base, order: Vec::new(), favoured: Vec::new(), stubs, mate, pair_raster, book, class_id, no_fill, dropped: Vec::new(), objs, thermals, iterations: 0, soft_routes: 0, repair_boxes: 0, notes };
 
     // which nets need routing
     let mut order: Vec<usize> = Vec::new();
@@ -867,4 +1032,34 @@ fn prepare_inner<'a>(board: &'a Board, opt: Options, t0: Instant) -> (Job<'a>, V
     crate::say!("{} nets to route, {} pour nets to keep whole", order.len(), pour_raster.len());
     job.order = order.clone();
     (job, order, pour_raster)
+}
+
+/// A pad with no plated hole is joined on the first layer of its stack only (`Pad::joins_on`):
+/// its copper on any other layer keeps other nets off as before and joins nothing, so it is
+/// taken out of the copper its net is joined by. (Two back-side tracks ending on an edge
+/// connector's back copper were taken for joined: PCBWorld's Kefersender, 2026-12-03.)
+///
+/// (Pads of one net that only seem to touch need no pass of their own any more: a cell counts
+/// as joining copper only well inside its shape, `Grid::stamp_core`, so cells side by side mean
+/// copper that overlaps.)
+fn off_where_not_joined(board: &Board, grid: &Grid, base: &mut State) {
+    for pad in &board.pads {
+        let Some(i) = pad.net else { continue };
+        for (k, poly) in &pad.polys {
+            let l: usize = k.parse().expect("layer index");
+            if pad.joins_on(l) {
+                continue;
+            }
+            let shape = Shape::Poly(poly.clone());
+            let (xa, ya, xb, yb) = grid.span(shape.bbox(), 0.0);
+            for cy in ya..=(yb + 1).min(grid.h - 1) {
+                for cx in xa..=(xb + 1).min(grid.w - 1) {
+                    let c = cy * grid.w + cx;
+                    if base.core[l][c] == i as u16 + 1 && shape.dist(grid.center(c)) <= 1e-9 {
+                        base.core[l][c] = 0;
+                    }
+                }
+            }
+        }
+    }
 }

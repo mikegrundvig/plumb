@@ -13,6 +13,7 @@ use crate::raster::*;
 use std::collections::HashMap;
 
 /// A pad that meets its pour through a thermal relief, on one layer.
+#[derive(Clone)]
 pub struct Thermal {
     pub net: usize,
     pub layer: usize,
@@ -215,7 +216,6 @@ impl<'a> Job<'a> {
                 }
                 best.map(|b| b.1)
             };
-            let all: Vec<bool> = (0..strict.len()).map(|k| k != 0).collect();
             // spokes and tracks the pad has, by one count or the other, as KiCad counts
             // (drc_test_provider_zone_connections.cpp): spokes whose fill reaches past the gap,
             // into a piece that counts; then tracks from inside the pad (grown by half the gap)
@@ -325,14 +325,88 @@ impl<'a> Job<'a> {
                     }
                 }
             }
-            // with nothing else, KiCad counts the spokes into islands after all
-            let (sure, maybe) = (tally(self, &strict, routes), tally(self, &loose, routes));
-            let maybe = if maybe == 0 { tally(self, &all, routes) } else { maybe };
-            // KiCad (drc_test_provider_zone_connections.cpp) leaves out only a spoke into fill whose
-            // single connection is the pad itself: one into a piece something else of the net
-            // reaches counts (`loose`). Doubting all but the main pour (`strict`) came from pieces
-            // the pad's own barrel joined (fixed in `fill_pieces`); it blocked sizes KiCad passes
-            // (the stepper's 30 x 40 at 0 missing, 2026-11-30). Tracks still go to the main pour first.
+            // What KiCad will count, as far as the model can be sure: the spokes into pieces something
+            // else of the net reaches, and the tracks. With none of those, KiCad counts the spokes
+            // into islands after all; but the model cannot be sure a piece is an island (KiCad's exact
+            // fill passes necks the grid does not, and may find something else of the net in it), and
+            // were one of them not, KiCad would count that piece's spokes alone. So then the count
+            // that is sure is the fewest into any one piece.
+            let counted = |job: &Self, routes: &[NetRoute]| {
+                let n = tally(job, &loose, routes);
+                if n > 0 {
+                    return n;
+                }
+                (1..strict.len() as u32)
+                    .filter_map(|k| {
+                        let only: Vec<bool> = (0..strict.len() as u32).map(|j| j == k).collect();
+                        Some(tally(job, &only, routes)).filter(|&n| n > 0)
+                    })
+                    .min()
+                    .unwrap_or(0)
+            };
+            // 4. still short: short tracks into whatever fill the pad has round it. KiCad counts a
+            // track from inside the pad to over the zone's fill as a spoke whatever piece that is
+            // (the island rule is for the fill's own spokes), and the copper does join the pad to it.
+            // A header pin between two pieces of fill got 1 of 2 until it had these (2026-12-02).
+            if counted(self, routes) < t.need {
+                for k in [0, 2, 4, 6, 1, 3, 5, 7] {
+                    if tally(self, &loose, routes) >= t.need {
+                        break;
+                    }
+                    let to = self.out_from(t, t.angle + 45.0 * k as f64, t.gap + 0.3);
+                    if near_piece(to).is_none() {
+                        continue;
+                    }
+                    // not a second track along one already there
+                    let dup = |a: P, b: P| (a[0] - t.at[0]).abs() < 1e-9 && (a[1] - t.at[1]).abs() < 1e-9 && (b[0] - to[0]).abs() < 1e-6 && (b[1] - to[1]).abs() < 1e-6;
+                    if routes[t.net].tracks.iter().any(|tr| tr.0 == t.layer && (dup(tr.1, tr.2) || dup(tr.2, tr.1))) {
+                        continue;
+                    }
+                    if let Some(w) = self.profiles[t.net].iter().map(|p| p.width).find(|&w| self.line_ok(routes, t.net, t.layer, t.at, to, w)) {
+                        add(self, st, routes, t.at, to, w.min(t.spoke_width.max(narrow)));
+                    }
+                }
+            }
+            // 5. still short: the fill has one narrow way to the pad (a switch pin boxed in by a USB
+            // pair but for a channel to one side), and the eight ways above miss it. A track every
+            // 11.25°, a few lengths, each to a cell the fill surely covers; the ones furthest from the
+            // tracks the pad already has go first, and none goes within 11° of another (that would be
+            // one track drawn twice). The macro pad stalled at 80 mm on this: one track in, and a
+            // spoke KiCad had by the way it chamfers the fill's corners, which no grid can confirm.
+            if counted(self, routes) < t.need {
+                let bearing = |p: P| (-(p[1] - t.at[1])).atan2(p[0] - t.at[0]).to_degrees();
+                let apart = |a: f64, b: f64| ((a - b + 540.0).rem_euclid(360.0) - 180.0).abs();
+                let had = |routes: &[NetRoute]| -> Vec<f64> {
+                    let from_pad = |a: P, b: P| (t.shape.dist(a) <= 0.0 && t.shape.dist(b) > 0.0).then(|| bearing(b));
+                    routes[t.net].tracks.iter().filter(|tr| tr.0 == t.layer).filter_map(|tr| from_pad(tr.1, tr.2).or(from_pad(tr.2, tr.1))).collect()
+                };
+                let before = had(routes);
+                let mut ways: Vec<(f64, f64, P)> = Vec::new();
+                for k in 0..32 {
+                    let degrees = t.angle + 11.25 * k as f64;
+                    for beyond in [0.3, 0.2, 0.45, 0.6] {
+                        let to = self.out_from(t, degrees, t.gap + beyond);
+                        if fill[cell_at(to)] == net && piece[cell_at(to)] != 0 {
+                            let room = before.iter().map(|&b| apart(b, bearing(to))).fold(180.0, f64::min);
+                            ways.push((room, beyond, to));
+                            break;
+                        }
+                    }
+                }
+                ways.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.total_cmp(&b.1)));
+                for (_, _, to) in ways {
+                    if tally(self, &loose, routes) >= t.need {
+                        break;
+                    }
+                    if had(routes).iter().any(|&b| apart(b, bearing(to)) < 11.0) {
+                        continue;
+                    }
+                    if let Some(w) = self.profiles[t.net].iter().map(|p| p.width).find(|&w| self.line_ok(routes, t.net, t.layer, t.at, to, w)) {
+                        add(self, st, routes, t.at, to, w.min(t.spoke_width.max(narrow)));
+                    }
+                }
+            }
+            let (sure, maybe) = (tally(self, &strict, routes), counted(self, routes));
             if maybe < t.need {
                 // Where no spoke could cross the gap at all (foreign copper shuts
                 // every way, by exact geometry, every 22.5°), no fill reaches the
@@ -348,7 +422,12 @@ impl<'a> Job<'a> {
                         self.line_ok(routes, t.net, t.layer, t.at, end, 0.02)
                     })
                     .count();
-                if open > 0 {
+                // (nor where pours are kept off the pad's place: a pad inside a no-pour area has
+                // no fill round it for a spoke to come from, and KiCad counts none to find short;
+                // a probe's six pads inside the intent's own [[no_pour]] were each "0 of 2
+                // spokes", and a board KiCad passed was "never counted complete"; 2026-12-09)
+                let no_fill_here = self.board.keepouts.iter().any(|k| k.no_fills && k.layers.contains(&t.layer) && crate::geom::in_poly(t.at, &k.poly));
+                if open > 0 && !no_fill_here {
                     let line = format!("min_resolved_spokes: {} pad at ({:.3}, {:.3}) on layer {}: {} of {} spokes into the main pour{}, {} spoke ways open", self.board.nets[t.net].name, t.at[0], t.at[1], t.layer, sure, t.need, if maybe > sure { format!(", {} counting small pieces", maybe) } else { String::new() }, open);
                     short.push((line, false));
                 }

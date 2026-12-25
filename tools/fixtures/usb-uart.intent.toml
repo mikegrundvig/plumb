@@ -1,0 +1,54 @@
+[board]
+width = 16
+height = 19
+layers = 2
+shrink = false
+step = 1.0
+min_width = 14
+min_height = 18          # 18 x 18 had no room for U1 in run 1
+
+[[pour]]
+net = "GND"
+layers = ["F.Cu", "B.Cu"]
+
+[[netclass]]
+name = "Power"
+nets = ["+5V"]
+track_width = 0.5
+clearance = 0.2
+via_diameter = 0.6
+via_drill = 0.3
+
+# USB-C mouth on the left edge. The footprint's mouth is its +Y ("bottom") side as drawn
+# (pads at -Y); KiCad rotates counter-clockwise, so 270 turns that side to face left.
+[[edge]]
+side = "left"
+parts = ["J1"]
+overhang = 0.5
+
+[[rotations]]
+parts = ["J1"]
+allow = [270]
+
+# Header on the opposite (right) edge, its row along the edge.
+[[edge]]
+side = "right"
+parts = ["J2"]
+
+[[rotations]]
+parts = ["J2"]
+allow = [0]
+
+[[current]]
+nets = ["+5V"]
+amps = 0.5
+
+[fab]
+maker = "jlcpcb"
+
+# V3 (the CH340C's internal 3.3 V regulator output) needs its 100 nF at the pin; run 2 left it 5.3 mm
+# away because the review's decoupling check skips power_out pins.
+[[near]]
+part = "C3"
+to = "U1.4"
+within = 2.5

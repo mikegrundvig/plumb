@@ -58,5 +58,15 @@
       "2": {"min_track_width": 0.15, "min_clearance": 0.15, "min_via_diameter": 0.6, "min_through_hole_diameter": 0.25, "min_via_annular_width": 0.175, "min_hole_to_hole": 0.35, "min_copper_edge_clearance": 0.25, "min_text_height": 1.0, "min_text_thickness": 0.1, "pth_annular": 0.175, "npth_min": 0.35},
       "4": {"min_track_width": 0.15, "min_clearance": 0.15, "min_via_diameter": 0.6, "min_through_hole_diameter": 0.25, "min_via_annular_width": 0.175, "min_hole_to_hole": 0.35, "min_copper_edge_clearance": 0.4, "min_text_height": 1.0, "min_text_thickness": 0.1, "pth_annular": 0.175, "npth_min": 0.35}
     }
+  },
+  "seeed": {
+    "name": "Seeed Fusion, standard PCB",
+    "source": "https://support.seeed.cc/portal/en/kb/articles/fusion-pcb-specification",
+    "read": "2026-12-09",
+    "notes": "1 oz copper, the 4/4 mil option (5/5 and 6/6 are the other choices at order). Via pad is the 0.2 mm smallest via hole and its 0.1 mm ring. Plated hole to trace is given as 12 mil with a word to confirm the measure in the DFM review; it is taken as written, for vias and component holes alike. 4 layers: inner traces at least 0.15 mm, taken for the whole board (KiCad has one minimum); inner spacing is not published. Plated slot at least 0.65 mm; no slot ring published. Seeed says the order's configuration and its DFM review set the final limits.",
+    "layers": {
+      "2": {"min_track_width": 0.1016, "min_clearance": 0.1016, "min_via_diameter": 0.4, "min_through_hole_diameter": 0.2, "min_via_annular_width": 0.1, "min_hole_clearance": 0.3048, "min_hole_to_hole": 0.3, "min_copper_edge_clearance": 0.3, "min_text_height": 0.5842, "min_text_thickness": 0.1016, "pth_annular": 0.152, "npth_min": 0.2, "pth_hole_to_hole": 0.45, "pth_hole_clearance": 0.3048, "plated_slot_min": 0.65},
+      "4": {"min_track_width": 0.15, "min_clearance": 0.1016, "min_via_diameter": 0.4, "min_through_hole_diameter": 0.2, "min_via_annular_width": 0.1, "min_hole_clearance": 0.3048, "min_hole_to_hole": 0.3, "min_copper_edge_clearance": 0.3, "min_text_height": 0.5842, "min_text_thickness": 0.1016, "pth_annular": 0.152, "npth_min": 0.2, "pth_hole_to_hole": 0.45, "pth_hole_clearance": 0.3048, "plated_slot_min": 0.65}
+    }
   }
 }

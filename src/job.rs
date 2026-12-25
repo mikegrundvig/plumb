@@ -14,6 +14,7 @@ const CARRY_NECK: f64 = 1.0;
 
 /// A track width a net may use, with the rasters that go with it. A net's
 /// first profile is its class width; the rest are the widths it may neck to.
+#[derive(Clone)]
 pub struct Profile {
     pub width: f64,
     pub track_raster: usize,
@@ -25,6 +26,7 @@ pub struct Profile {
 /// first grid cell where a class-width track may run, checked against the
 /// fixed copper with exact geometry, not the grid. It is what lets a track
 /// leave a fine-pitch pad centred, at the widest width that truly fits.
+#[derive(Clone)]
 pub struct Stub {
     pub layer: usize,
     /// The pad's centre.
@@ -79,6 +81,7 @@ impl NetRoute {
 }
 
 /// The whole job: the board, the fixed state and the routes so far.
+#[derive(Clone)]
 pub struct Job<'a> {
     pub board: &'a Board,
     pub router: Router,
@@ -119,6 +122,13 @@ pub struct Job<'a> {
     /// Pads on thermal reliefs, for the spoke count.
     pub thermals: Vec<crate::spokes::Thermal>,
     pub iterations: usize,
+    /// Soft routes run so far: the unit a step's work is budgeted in (not seconds: a run
+    /// does the same on a busy machine as on an idle one).
+    pub soft_routes: usize,
+    /// Boxes the regional repair has tried (`repair.rs`).
+    pub repair_boxes: usize,
+    /// What the setup has to say for the report (`Output::notes`).
+    pub notes: Vec<String>,
 }
 
 impl<'a> Job<'a> {
@@ -167,7 +177,20 @@ impl<'a> Job<'a> {
         let c = self.class(i);
         match self.board.sizes.get(&self.board.nets[i].class) {
             Some(s) if !s.via_d.is_empty() => (s.via_d[place], s.via_drill[place]),
-            _ => (c.via_d, c.via_drill),
+            // (drilled larger where its current needs more barrel)
+            _ => crate::review::via_for(&self.board.nets[i], c.via_d, c.via_drill),
+        }
+    }
+
+    /// The via net i takes at cell `c` across the layers of span `sp`, the board routed as
+    /// `st`: its raster, diameter and drill. Its class's where that fits or it may not
+    /// shrink; else the smaller size the search chose there (`Router::via_choice`).
+    pub fn via_at(&self, st: &State, i: usize, sp: usize, c: usize, layer: usize) -> (usize, f64, f64) {
+        let r0 = self.profiles[i][0].via_rasters[sp];
+        let (d, drill) = self.via_here(i, self.router.place[layer][c] as usize);
+        match self.router.via_choice(&self.fixed, Some(st), i as u16 + 1, r0, c) {
+            Some((down, raster, _)) if down > 0 => (raster, self.fixed.via[raster].r * 2.0, drill),
+            _ => (r0, d, drill),
         }
     }
 
@@ -382,6 +405,21 @@ impl<'a> Job<'a> {
             }
             let to = self.router.grid.center(s.node as usize % n);
             let steps = (s.len / 0.02).ceil().max(1.0) as usize;
+            // the points along the stub that are tested, and the box they lie in: copper whose own
+            // box is further from it than the distance asked cannot be near any of them, and is
+            // not measured (every track of every other net was, against every point: a fifth of a
+            // run's time on a board of a thousand tracks, 2026-12-05)
+            let pts: Vec<P> = (0..=steps)
+                .map(|q| {
+                    let f = q as f64 / steps as f64;
+                    [s.from[0] + f * (to[0] - s.from[0]), s.from[1] + f * (to[1] - s.from[1])]
+                })
+                .collect();
+            let (x0, y0, x1, y1) = (s.from[0].min(to[0]), s.from[1].min(to[1]), s.from[0].max(to[0]), s.from[1].max(to[1]));
+            let near = |a: P, b: P, reach: f64| {
+                let reach = reach + 1e-6;
+                a[0].min(b[0]) - reach <= x1 && a[0].max(b[0]) + reach >= x0 && a[1].min(b[1]) - reach <= y1 && a[1].max(b[1]) + reach >= y0
+            };
             let crossed = routes.iter().enumerate().any(|(j, r)| {
                 if j == i {
                     return false;
@@ -391,12 +429,13 @@ impl<'a> Job<'a> {
                 let need = s.width / 2.0 + most(&self.book.track[cj].clr.track) + 0.005;
                 let need_via = s.width / 2.0 + most(&self.book.via[cj].clr.track) + 0.005;
                 let need_hole = s.width / 2.0 + most(&self.book.via[cj].hole.track) + 0.005;
-                (0..=steps).any(|q| {
-                    let f = q as f64 / steps as f64;
-                    let p = [s.from[0] + f * (to[0] - s.from[0]), s.from[1] + f * (to[1] - s.from[1])];
-                    r.tracks.iter().any(|t| t.0 == s.layer && Shape::Seg(t.1, t.2, t.3 / 2.0).dist(p) < need)
-                        || r.vias.iter().any(|v| v.3 <= s.layer && s.layer <= v.4 && (Shape::Circle(v.0, v.1 / 2.0).dist(p) < need_via || Shape::Circle(v.0, v.2 / 2.0).dist(p) < need_hole))
-                })
+                r.tracks.iter().any(|t| t.0 == s.layer && near(t.1, t.2, t.3 / 2.0 + need) && pts.iter().any(|&p| Shape::Seg(t.1, t.2, t.3 / 2.0).dist(p) < need))
+                    || r.vias.iter().any(|v| {
+                        v.3 <= s.layer
+                            && s.layer <= v.4
+                            && near(v.0, v.0, (v.1 / 2.0 + need_via).max(v.2 / 2.0 + need_hole))
+                            && pts.iter().any(|&p| Shape::Circle(v.0, v.1 / 2.0).dist(p) < need_via || Shape::Circle(v.0, v.2 / 2.0).dist(p) < need_hole)
+                    })
             });
             if crossed {
                 continue;
@@ -498,8 +537,9 @@ impl<'a> Job<'a> {
             let (lb, pb) = at(path[k + 1]);
             if la != lb {
                 if !st.linked(net, la, lb, path[k] as usize % n) {
-                    let span = self.router.spans[self.router.span_for[la][lb]];
-                    let (d, drill) = self.via_here(i, self.router.place[la][path[k] as usize % n] as usize);
+                    let sp = self.router.span_for[la][lb];
+                    let span = self.router.spans[sp];
+                    let (_, d, drill) = self.via_at(st, i, sp, path[k] as usize % n, la);
                     let v = (pa, d, drill, span.0, span.1);
                     for o in self.via_objs(i, &v) {
                         self.router.apply(st, &o);
@@ -534,6 +574,7 @@ impl<'a> Job<'a> {
         let n = self.router.grid.n;
         let net = i as u16 + 1;
         let class = self.class(i);
+        let (via_d, via_drill) = crate::review::via_for(&self.board.nets[i], class.via_d, class.via_drill);
         let m = self.router.par.margin;
         let wide = &self.profiles[i][0];
         let mut hit: Vec<usize> = Vec::new();
@@ -544,7 +585,10 @@ impl<'a> Job<'a> {
             let next = if k + 1 < path.len() { path[k + 1] as usize / n } else { l };
             let span = if next != l && !st.linked(net, l, next, c) { Some(self.router.span_for[l][next]) } else { None };
             let track_blocked = !self.router.cell_ok(st, net, l, c, wide.track_raster, narrow);
-            let via_blocked = span.map(|sp| { let v = st.via[wide.via_rasters[sp]].cells[c]; !(v == 0 || v == net) }).unwrap_or(false);
+            // (the via it would be here: a smaller one than its class's where it has shrunk to fit)
+            let via = span.map(|sp| self.via_at(st, i, sp, c, l));
+            let (via_d, via_drill) = via.map(|v| (v.1, v.2)).unwrap_or((via_d, via_drill));
+            let via_blocked = via.map(|(r, _, _)| { let v = st.via[r].cells[c]; !(v == 0 || v == net) }).unwrap_or(false);
             let (lo, hi) = span.map(|sp| self.router.spans[sp]).unwrap_or((l, l));
             if !track_blocked && !via_blocked {
                 continue;
@@ -564,7 +608,7 @@ impl<'a> Job<'a> {
                 let most = |list: &[f64]| self.router.rule_max(list, ci);
                 let clr = most(&theirs.clr.track).max(most(&theirs.clr.via)).max(most(&their_via.clr.track)).max(most(&their_via.clr.via));
                 let need_track = width / 2.0 + clr + m;
-                let need_via = class.via_d / 2.0 + clr + m;
+                let need_via = via_d / 2.0 + clr + m;
                 let mut blocks = false;
                 for t in &r.tracks {
                     let d = Shape::Seg(t.1, t.2, t.3 / 2.0).dist(p);
@@ -577,7 +621,7 @@ impl<'a> Job<'a> {
                     let d = Shape::Circle(v.0, v.1 / 2.0).dist(p);
                     let hole = Shape::Circle(v.0, v.2 / 2.0).dist(p);
                     if (track_blocked && v.3 <= l && l <= v.4 && (d < need_track || hole < width / 2.0 + most(&their_via.hole.track) + m))
-                        || (via_blocked && v.3 <= hi && lo <= v.4 && (d < need_via || hole < class.via_drill / 2.0 + most(&their_via.h2h) + m))
+                        || (via_blocked && v.3 <= hi && lo <= v.4 && (d < need_via || hole < via_drill / 2.0 + most(&their_via.h2h) + m))
                     {
                         blocks = true;
                         break;
@@ -647,9 +691,15 @@ impl<'a> Job<'a> {
 
     /// Route a net over the board as if no other signal were on it, paying
     /// for every cell another net holds. Returns the nets it overlaps
-    /// (itself among them), an empty list when it overlaps nothing, or None
-    /// when even the empty board has no way through.
-    pub fn route_soft(&mut self, st: &mut State, i: usize, routes: &mut [NetRoute]) -> Option<Vec<usize>> {
+    /// (itself among them; none when it overlaps nothing), and whether every
+    /// piece had a way: false when even the empty board has none for some
+    /// piece. That piece is left and the others are still joined, and what
+    /// they overlap is still said: a net that cannot be whole gives way like
+    /// any other. (It used to stop at the stuck piece and say nothing of the
+    /// track it had just laid beside another net's: the two were written
+    /// nearer than their clearance, gen0023 cut and finished, 2026-12-03.)
+    pub fn route_soft(&mut self, st: &mut State, i: usize, routes: &mut [NetRoute]) -> (Vec<usize>, bool) {
+        self.soft_routes += 1;
         let net = i as u16 + 1;
         self.mark_mate(i, routes);
         let n = self.router.grid.n;
@@ -670,10 +720,13 @@ impl<'a> Job<'a> {
         self.mark_mate(i, routes);
         let mut before = usize::MAX;
         let mut free_aim = false;
+        // a node of each piece that has no way out of its copper
+        let mut stuck: Vec<u32> = Vec::new();
         loop {
             let boxes = self.boxes(i, &routes[i]);
             let pieces = crate::prof::time("soft: components", || self.router.components(st, net, &boxes));
-            if pieces.len() <= 1 {
+            let is_stuck = |p: &Vec<u32>| stuck.iter().any(|s| p.contains(s));
+            if pieces.len() <= 1 || pieces.iter().all(is_stuck) {
                 break;
             }
             if pieces.len() >= before {
@@ -684,7 +737,13 @@ impl<'a> Job<'a> {
                 break;
             }
             before = pieces.len();
-            let (src, pieces, aimed) = self.aim(i, routes, pieces, free_aim);
+            let (mut src, mut pieces, aimed) = self.aim(i, routes, pieces, free_aim);
+            // (from a piece not yet found stuck: a stuck one may still be reached from another)
+            if !aimed && stuck.iter().any(|s| src.contains(s)) {
+                if let Some(k) = pieces.iter().position(|p| !stuck.iter().any(|s| p.contains(s))) {
+                    std::mem::swap(&mut src, &mut pieces[k]);
+                }
+            }
             let src_id = self.router.comp[src[0] as usize];
             let mut drawn = false;
             let stubs = crate::prof::time("soft: stub_set", || self.stub_set(i, src_id, routes));
@@ -707,7 +766,7 @@ impl<'a> Job<'a> {
                     let (l, c) = (node as usize / n, node as usize % n);
                     let next = if k + 1 < path.len() { path[k + 1] as usize / n } else { l };
                     let via_blocked = next != l && !st.linked(net, l, next, c) && {
-                        let v = st.via[vis[self.router.span_for[l][next]]].cells[c];
+                        let v = st.via[self.via_at(st, i, self.router.span_for[l][next], c, l).0].cells[c];
                         !(v == 0 || v == net)
                     };
                     if via_blocked || !self.router.cell_ok(st, net, l, c, ti, narrow) {
@@ -768,10 +827,12 @@ impl<'a> Job<'a> {
                         eprintln!("    cell ({:.3}, {:.3}) l{} = {} hw {:.3}: {}", p[0], p[1], l, v, hw, near.join("; "));
                     }
                 }
-                return None;
+                // left where it is; the other pieces go on (and count from here)
+                stuck.push(src[0]);
+                before = usize::MAX;
             }
         }
-        Some(hits)
+        (hits, stuck.is_empty())
     }
 
     /// After negotiation: for each net still unconnected, find the nets in
@@ -801,13 +862,14 @@ impl<'a> Job<'a> {
                 // it has stays: a many-pad net is short of a piece or two, not all)
                 let partial = routes[i].clone();
                 self.router.pres = self.router.par.pres_cap as f32;
-                let hits = self.route_soft(&mut st, i, routes);
+                let (hits, whole) = self.route_soft(&mut st, i, routes);
                 self.take_out(&mut st, i, routes);
                 routes[i] = partial;
                 if let Some(region) = self.region_of(&routes[i], self.reach()) {
                     self.restamp(&mut st, region, routes);
                 }
-                let blockers: Vec<usize> = hits.unwrap_or_default().into_iter().filter(|&j| j != i && !self.board.nets[j].pour).collect();
+                // (a net with a piece no move can free is not rescued: it cannot end whole)
+                let blockers: Vec<usize> = if whole { hits.into_iter().filter(|&j| j != i && !self.board.nets[j].pour).collect() } else { Vec::new() };
                 let mut now_failed: Vec<usize> = failed.iter().copied().filter(|&k| k != i).collect();
                 let mut ok = !blockers.is_empty();
                 if ok {
@@ -1193,22 +1255,21 @@ impl<'a> Job<'a> {
             None => crate::prof::time("negotiate: rebuild", || self.rebuild(routes)),
         };
         for pass in 0..max_iters {
+            // (past its allowance of work: the run is thrown away, so no more passes)
+            if self.router.stopped {
+                break;
+            }
             self.iterations += 1;
             let mut bad: Vec<usize> = Vec::new();
             for &i in &queue {
-                match crate::prof::time("negotiate: route_soft", || self.route_soft(&mut st, i, routes)) {
-                    Some(hits) => {
-                        for j in hits {
-                            if !bad.contains(&j) {
-                                bad.push(j);
-                            }
-                        }
+                let (hits, whole) = crate::prof::time("negotiate: route_soft", || self.route_soft(&mut st, i, routes));
+                for j in hits {
+                    if !bad.contains(&j) {
+                        bad.push(j);
                     }
-                    None => {
-                        if !failed.contains(&i) {
-                            failed.push(i);
-                        }
-                    }
+                }
+                if !whole && !failed.contains(&i) {
+                    failed.push(i);
                 }
             }
             // a coupled pair goes out and comes back together

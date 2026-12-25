@@ -32,7 +32,7 @@ pub enum Corridor {
 }
 
 /// The coarse search's scratch memory.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Coarse {
     pub w: usize,
     pub h: usize,
@@ -49,6 +49,9 @@ pub struct Coarse {
     /// A cell of the block lies one pitch from the differential partner.
     beside: Vec<bool>,
     target: Vec<u32>,
+    /// The estimate for each block (the same on every layer), worked out once a search.
+    hseen: Vec<u32>,
+    hval: Vec<f32>,
     /// The coarse path, blocks (layer * n + block), and the corridor around it.
     pub path: Vec<u32>,
     pub corridor: Vec<u32>,
@@ -102,6 +105,8 @@ impl Router {
             co.cheap = vec![0.0; layers * cn];
             co.beside = vec![false; layers * cn];
             co.target = vec![0; layers * cn];
+            co.hseen = vec![0; cn];
+            co.hval = vec![0.0; cn];
             co.corridor = vec![0; cn];
         }
         co.epoch += 1;
@@ -109,30 +114,10 @@ impl Router {
 
         let neck: &[u32] = &self.neck;
         let nep = self.neck_epoch;
-        let allowed = |s: &State, l: usize, c: usize| -> bool {
-            let v = s.track[ti].cells[l][c];
-            if v == 0 || v == net {
-                return true;
-            }
-            match narrow {
-                Some(nr) => {
-                    let u = s.track[nr.raster].cells[l][c];
-                    (u == 0 || u == net) && (nr.anywhere || neck[l * n + c] == nep)
-                }
-                None => false,
-            }
-        };
         let tr = &legal.track[ti];
         let pres = if self.favoured { self.pres / 4.0 } else { self.pres };
         let hist: &[f32] = &self.hist;
         let neck_cost = self.par.neck_cost as f32;
-        let extra = |l: usize, c: usize| -> f32 {
-            let thin = if tr.cells[l][c] == 0 || tr.cells[l][c] == net { 0.0 } else { neck_cost };
-            match rip {
-                Some(r) => thin + hist[l * n + c] + if allowed(r, l, c) { 0.0 } else { pres },
-                None => thin,
-            }
-        };
         let cells_of = |b: usize| {
             let (bx, by) = (b % cw, b / cw);
             let (x0, y0) = (bx * K, by * K);
@@ -140,16 +125,44 @@ impl Router {
         };
         // block info, once per search
         let (pair, pair_epoch, pair_on) = (&self.pair, self.pair_epoch, self.pair_on);
+        let anywhere = narrow.map_or(false, |nr| nr.anywhere);
         let info = |co: &mut Coarse, l: usize, b: usize| -> (bool, f32, bool) {
             let k = l * cn + b;
             if co.info_seen[k] != ep {
                 co.info_seen[k] = ep;
                 let mut best = f32::MAX;
                 let mut beside = false;
-                for c in cells_of(b) {
-                    if allowed(legal, l, c) {
-                        best = best.min(extra(l, c));
-                        beside |= pair_on && pair[l * n + c] == pair_epoch;
+                // The block's cells row by row, this layer's part of each raster found once a
+                // block. A cell is open where a track of the net may stand at its class's width,
+                // or at the narrow one where necking is allowed; its price is the neck's, the
+                // history of the cell, and the present price where the routed board forbids it:
+                // as the fine search reckons a cell.
+                let lt: &[u16] = &tr.cells[l];
+                let rt: Option<&[u16]> = rip.map(|r| r.track[ti].cells[l].as_slice());
+                let ln: Option<&[u16]> = narrow.map(|nr| legal.track[nr.raster].cells[l].as_slice());
+                let rn: Option<&[u16]> = match (rip, narrow) {
+                    (Some(r), Some(nr)) => Some(r.track[nr.raster].cells[l].as_slice()),
+                    _ => None,
+                };
+                let (hl, nl, pl) = (&hist[l * n..(l + 1) * n], &neck[l * n..(l + 1) * n], &pair[l * n..(l + 1) * n]);
+                let necked = |cells: &[u16], c: usize| {
+                    let q = cells[c];
+                    (q == 0 || q == net) && (anywhere || nl[c] == nep)
+                };
+                let (x0, y0) = ((b % cw) * K, (b / cw) * K);
+                for y in y0..(y0 + K).min(gh) {
+                    for c in y * gw + x0..y * gw + (x0 + K).min(gw) {
+                        let wide = lt[c] == 0 || lt[c] == net;
+                        if !wide && !ln.map_or(false, |cells| necked(cells, c)) {
+                            continue;
+                        }
+                        let thin = if wide { 0.0 } else { neck_cost };
+                        let more = match rt {
+                            Some(rt) => thin + hl[c] + if rt[c] == 0 || rt[c] == net || rn.map_or(false, |cells| necked(cells, c)) { 0.0 } else { pres },
+                            None => thin,
+                        };
+                        best = best.min(more);
+                        beside |= pair_on && pl[c] == pair_epoch;
                     }
                 }
                 co.open[k] = best < f32::MAX;
@@ -192,16 +205,24 @@ impl Router {
         }
         // a box per piece is fine here: the coarse grid is 16 times smaller
         let cheapest = if self.pair_on { self.par.pair_gain as f32 } else { 1.0 };
-        let heur = |k: usize| -> f32 {
-            let (x, y) = ((k % cn % cw) as i32, (k % cn / cw) as i32);
-            let mut best = f32::MAX;
-            for b in &tboxes {
-                let dx = (b[0] - x).max(x - b[2]).max(0) as f32;
-                let dy = (b[1] - y).max(y - b[3]).max(0) as f32;
-                best = best.min(dx.max(dy) + 0.4142 * dx.min(dy));
+        // the estimate, worked out once per block this search (it ran for a pop's check and for every
+        // neighbour's push, over a box for each of the net's other pieces)
+        let (mut hseen, mut hval) = (std::mem::take(&mut co.hseen), std::mem::take(&mut co.hval));
+        let mut heur = |k: usize| -> f32 {
+            let b = k % cn;
+            if hseen[b] != ep {
+                hseen[b] = ep;
+                let (x, y) = ((b % cw) as i32, (b / cw) as i32);
+                let mut best = f32::MAX;
+                for t in &tboxes {
+                    let dx = (t[0] - x).max(x - t[2]).max(0) as f32;
+                    let dy = (t[1] - y).max(y - t[3]).max(0) as f32;
+                    best = best.min(dx.max(dy) + 0.4142 * dx.min(dy));
+                }
+                // a block is K cells; the first and last block may be crossed only in part
+                hval[b] = ((best - 1.0).max(0.0)) * K as f32 * cheapest * 1.001;
             }
-            // a block is K cells; the first and last block may be crossed only in part
-            ((best - 1.0).max(0.0)) * K as f32 * cheapest * 1.001
+            hval[b]
         };
 
         let mut heap = crate::heap::MinHeap::new();
@@ -216,6 +237,9 @@ impl Router {
             heap.push(heur(k), k as u32);
         }
         let via_cost = (self.par.via_cost / self.grid.g) as f32 * self.via_scale;
+        let shrink_cost = (self.par.shrink_cost / self.grid.g) as f32;
+        // (no via costs less than the class's own uncontested, unless a price was set below nothing)
+        let floor = shrink_cost >= 0.0 && pres >= 0.0;
         let mut goal = None;
         let mut popped = 0u64;
         while let Some((f, k)) = heap.pop() {
@@ -265,22 +289,20 @@ impl Router {
                     continue;
                 }
                 let raster = vis[self.span_for[l][l2]];
+                // the net's own barrel anywhere in the block, else the cheapest via any of its cells
+                // takes: its class's own, uncontested, is the least there is, so the first cell
+                // that takes one ends the look (every cell was asked, 16 a block, at every pop)
                 let mut step = f32::MAX;
-                for c in cells_of(b) {
-                    if cur.linked(net, l, l2, c) {
-                        step = 0.5;
-                        break;
-                    }
-                    if self.no_vias {
-                        continue;
-                    }
-                    let v = legal.via[raster].cells[c];
-                    if v == 0 || v == net {
-                        let fight = match rip {
-                            Some(r) if !(r.via[raster].cells[c] == 0 || r.via[raster].cells[c] == net) => pres * 6.0,
-                            _ => 0.0,
-                        };
-                        step = step.min(via_cost + fight);
+                if cells_of(b).any(|c| cur.linked(net, l, l2, c)) {
+                    step = 0.5;
+                } else if !self.no_vias {
+                    for c in cells_of(b) {
+                        if let Some((down, _, fought)) = crate::search::via_choice(&self.smaller, legal, rip, net, raster, c) {
+                            step = step.min(via_cost + down as f32 * shrink_cost + if fought { pres * 6.0 } else { 0.0 });
+                            if down == 0 && !fought && floor {
+                                break;
+                            }
+                        }
                     }
                 }
                 if step == f32::MAX {
@@ -297,6 +319,9 @@ impl Router {
             }
         }
         crate::prof::count("coarse: blocks popped", popped);
+        self.work += popped;
+        let co = &mut self.coarse;
+        (co.hseen, co.hval) = (hseen, hval);
         let Some(goal) = goal else { return Corridor::NoWay };
         co.path.clear();
         let mut k = goal as u32;

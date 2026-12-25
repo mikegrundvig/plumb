@@ -13,12 +13,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # the placement constraints file (`plumb place`)
 toml = "1.2.1"
+# the schematic's item ids, derived (the same circuit gives the same file)
+uuid = { version = "1", default-features = false, features = ["v5"] }
+# the schematic's picture: KiCad plots a schematic as SVG only, and an agent reads a PNG
+# (text is plotted as outlines, so no fonts are needed)
+resvg = { version = "0.50.0", default-features = false }
 # the MCP server (`plumb mcp`), only with --features mcp
 rmcp = { version = "3.9.0", default-features = false, features = ["server", "transport-io"], optional = true }
-tokio = { version = "1.54.1", features = ["rt", "macros", "io-std", "process"], optional = true }
+tokio = { version = "1.54.1", features = ["rt", "macros", "io-std", "process", "time"], optional = true }
+# pictures in MCP results
+base64 = { version = "0.23.1", optional = true }
 
 [features]
-mcp = ["dep:rmcp", "dep:tokio"]
+mcp = ["dep:rmcp", "dep:tokio", "dep:base64"]
 
 [profile.release]
 opt-level = 3

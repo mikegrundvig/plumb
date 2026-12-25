@@ -1,0 +1,43 @@
+# What the circuit cannot say: the board, its copper, and where parts may go.
+
+[board]
+width = 40          # mm: the size to start from
+height = 30
+layers = 2
+shrink = true       # then smaller, 1 mm at a time, while it still routes clean
+step = 1.0
+min_width = 20
+min_height = 20
+
+[[pour]]            # a ground pour on both sides
+net = "GND"
+layers = ["F.Cu", "B.Cu"]
+
+[[netclass]]
+name = "Default"
+track_width = 0.2
+clearance = 0.2
+
+[[netclass]]
+name = "Power"
+nets = ["+5V", "+3V3"]
+track_width = 0.4
+
+[[facing]]          # the USB-C mouth (the bottom of its footprint as drawn) faces out, on any edge
+parts = ["J1"]
+side = "bottom"
+
+[[corner]]          # mounting holes ride the corners as the board shrinks
+parts = ["H1", "H2", "H3", "H4"]
+
+[[near]]            # the crystal close to the XTAL1 pin
+part = "Y1"
+to = "U1.7"
+within = 5.0
+
+[[current]]
+nets = ["+5V"]
+amps = 0.5
+
+[fab]
+maker = "jlcpcb"

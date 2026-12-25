@@ -331,11 +331,14 @@ impl<'a> Placer<'a> {
             }
             let b = self.court_box(k, poses[k]);
             for o in 0..n {
-                if moved.contains(&o) {
+                // (two parts that both moved are tested against each other too, once: two that
+                // changed places may not fit each other's, and one may stand in the room the
+                // other keeps for its pin labels)
+                if o == k || (moved.contains(&o) && o < k) {
                     continue;
                 }
                 let pair = (k.min(o), k.max(o));
-                if overlap(&b, &self.court_box(o, poses[o])) && !self.allowed.contains(&pair) && self.collide(k, poses[k], o, poses[o]) {
+                if (overlap(&b, &self.court_box(o, poses[o])) && !self.allowed.contains(&pair) && self.collide(k, poses[k], o, poses[o])) || self.too_near(k, poses[k], &b, o, poses[o], &self.court_box(o, poses[o])) {
                     return false;
                 }
             }
@@ -441,7 +444,11 @@ impl<'a> Placer<'a> {
         } else if matches!(self.kind[k], Kind::Facing(_)) && roll < 0.4 {
             // a facing part to another edge, turned to face out there, somewhere along it
             let edges = [Side::Top, Side::Bottom, Side::Left, Side::Right];
-            let e = edges[rng.pick(4)];
+            // (the one edge the intent names for it, where it names one)
+            let e = match self.facing_on[k] {
+                Some(e) => e,
+                None => edges[rng.pick(4)],
+            };
             let b = self.body(f);
             let along = [rng.range(b[0], b[2]), rng.range(b[1], b[3])];
             next[k] = self.facing_pose(k, e, along, f);

@@ -22,7 +22,7 @@ while read -r name rest; do
     [ -f "$dir/$name.generated.kicad_pcb" ] || cp "$dir/$name.kicad_pcb" "$dir/$name.generated.kicad_pcb"
     cp "$dir/$name.generated.kicad_pcb" "$dir/$name.kicad_pcb"
     t0=$(date +%s.%N)
-    line="$("$here/../target/release/plumb" route "$dir/$name.kicad_pcb" $ROUTER_ARGS 2> "$dir/route.log")"
+    line="$("$here/../target/release/plumb" route "$dir/$name.kicad_pcb" --no-picture $ROUTER_ARGS 2> "$dir/route.log")"
     secs=$(echo "$(date +%s.%N) - $t0" | bc)
     total=$((total + 1))
     case "$line" in COMPLETE*) complete=$((complete + 1)) ;; esac
